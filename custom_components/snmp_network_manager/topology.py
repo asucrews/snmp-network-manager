@@ -943,6 +943,103 @@ def resolve_lldp_local_port(
     return str(local_port), f"Port {local_port}", None
 
 
+def find_uplink_parent_node(
+    merged_nodes: dict, dev_reg: dr.DeviceRegistry | None, parent_mac: str
+) -> str | None:
+    """Find the topology node ID matching an uplink MAC.
+
+    Matches node ``attrs.mac`` first, then falls back to looking up the MAC
+    in the HA device registry and matching a node with that ``device_id``.
+    """
+    clean_parent_mac = normalize_mac(parent_mac)
+    if not clean_parent_mac:
+        return None
+
+    for possible_nid, possible_node in merged_nodes.items():
+        pmac = normalize_mac((possible_node.get("attrs") or {}).get("mac"))
+        if pmac == clean_parent_mac:
+            return possible_nid
+
+    if dev_reg is not None:
+        parent_dev = get_device_by_mac(dev_reg, clean_parent_mac)
+        if parent_dev is not None:
+            for possible_nid, possible_node in merged_nodes.items():
+                if (possible_node.get("attrs") or {}).get("device_id") == parent_dev.id:
+                    return possible_nid
+
+    return None
+
+
+def apply_ap_uplink_overrides(
+    hass: HomeAssistant,
+    merged_nodes: dict,
+    edges: list,
+    dev_reg: dr.DeviceRegistry,
+    ent_reg: er.EntityRegistry,
+) -> list:
+    """Apply AP uplink/mesh overrides from HA ``_uplink_mac`` sensor states."""
+    for nid, node in list(merged_nodes.items()):
+        attrs = node.get("attrs") or {}
+        if not attrs.get("is_ap"):
+            continue
+
+        dev_id = attrs.get("device_id")
+        if not dev_id:
+            # Fallback search by name
+            name = str(attrs.get("name") or "")
+            if name:
+                norm_name = normalize_name(name)
+                for dev in dev_reg.devices:
+                    if dev.name and normalize_name(dev.name) == norm_name:
+                        dev_id = dev.id
+                        break
+
+        if not dev_id:
+            continue
+
+        dev_entities = er.async_entries_for_device(ent_reg, dev_id)
+        for ent_entry in dev_entities:
+            if not ent_entry.entity_id.endswith("_uplink_mac"):
+                continue
+            state_val = hass.states.get(ent_entry.entity_id)
+            if (
+                not state_val
+                or not state_val.state
+                or state_val.state in ["unknown", "unavailable"]
+            ):
+                continue
+            parent_mac = normalize_mac(state_val.state)
+            if len(parent_mac) != 12:
+                continue
+
+            parent_nid = find_uplink_parent_node(merged_nodes, dev_reg, parent_mac)
+            if parent_nid and parent_nid != nid:
+                # Remove existing uplink edges where this AP is the source
+                edges = [edge for edge in edges if edge["src"] != nid]
+
+                # Add the new parent edge
+                is_parent_ap = (merged_nodes[parent_nid].get("attrs") or {}).get(
+                    "is_ap", False
+                )
+                edges.append({
+                    "kind": "fdb" if is_parent_ap else "lldp",
+                    "src": nid if is_parent_ap else parent_nid,
+                    "dst": parent_nid if is_parent_ap else nid,
+                    "attrs": {
+                        "type": "mesh" if is_parent_ap else "ethernet",
+                        "bridge_port": "Mesh Uplink" if is_parent_ap else "Uplink",
+                    },
+                })
+                _LOGGER.info(
+                    "Overrode AP %s uplink parent to %s via uplink_mac sensor",
+                    nid,
+                    parent_nid,
+                )
+                break
+
+    return edges
+
+
 _INFRA_ENDPOINT_NAME_RE = re.compile(
     r"^(?:ap|switch)(?:[\s_-]|\d|$)|\bgateway\b"
 )
@@ -2374,52 +2471,9 @@ class TopologyEngine:
             
         # 5.5 AP Uplink/Mesh Overrides: Use _uplink_mac sensors from HA to map AP parent uplinks
         try:
-            for nid, node in list(merged_nodes.items()):
-                if node.get("attrs", {}).get("is_ap"):
-                    dev_id = node.get("attrs", {}).get("device_id")
-                    if not dev_id:
-                        # Fallback search by name
-                        name = str(node.get("attrs", {}).get("name") or "")
-                        if name:
-                            norm_name = normalize_name(name)
-                            for dev in dev_reg.devices:
-                                if dev.name and normalize_name(dev.name) == norm_name:
-                                    dev_id = dev.id
-                                    break
-                                    
-                    if dev_id:
-                        dev_entities = er.async_entries_for_device(ent_reg, dev_id)
-                        for ent_entry in dev_entities:
-                            if ent_entry.entity_id.endswith("_uplink_mac"):
-                                state_val = self.hass.states.get(ent_entry.entity_id)
-                                if state_val and state_val.state and state_val.state not in ["unknown", "unavailable"]:
-                                    parent_mac = normalize_mac(state_val.state)
-                                    if len(parent_mac) == 12:
-                                        # Find the parent AP or switch node by MAC
-                                        parent_nid = None
-                                        for possible_nid, possible_node in merged_nodes.items():
-                                            pmac = normalize_mac(possible_node.get("attrs", {}).get("mac"))
-                                            if pmac == parent_mac:
-                                                parent_nid = possible_nid
-                                                break
-                                                
-                                        if parent_nid and parent_nid != nid:
-                                            # Remove existing uplink edges where this AP is the source
-                                            edges = [edge for edge in edges if edge["src"] != nid]
-                                            
-                                            # Add the new parent edge
-                                            is_parent_ap = merged_nodes[parent_nid].get("attrs", {}).get("is_ap", False)
-                                            edges.append({
-                                                "kind": "fdb" if is_parent_ap else "lldp",
-                                                "src": nid if is_parent_ap else parent_nid,
-                                                "dst": parent_nid if is_parent_ap else nid,
-                                                "attrs": {
-                                                    "type": "mesh" if is_parent_ap else "ethernet",
-                                                    "bridge_port": "Mesh Uplink" if is_parent_ap else "Uplink"
-                                                }
-                                            })
-                                            _LOGGER.info("Overrode AP %s uplink parent to %s via uplink_mac sensor", nid, parent_nid)
-                                            break
+            edges = apply_ap_uplink_overrides(
+                self.hass, merged_nodes, edges, dev_reg, ent_reg
+            )
         except Exception as mesh_err:
             _LOGGER.error("Error during AP mesh override: %s", mesh_err)
 
