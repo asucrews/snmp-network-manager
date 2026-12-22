@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.9] - 2026-12-22
+
+### 🐛 Fixed
+- 🗺️ **AP Node & Endpoint Purge (`topology.py`)**: Extracted Step 5.6 into `purge_infrastructure_endpoints()` and excluded nodes marked `is_ap` or `is_gateway` from being purged while keeping their MACs in `infra_macs_all` so duplicate plain endpoints are still removed before Step 7 promotes AP nodes, and switched name-based purge matching from normalized prefix/substring checks to word-based regex patterns on lower-cased raw names so ordinary devices (e.g., `SwitchBot`, `Apple`, `APC`) are not misclassified as switches or access points.
+
 ## [0.1.8] - 2026-12-22
 
 ### 🐛 Fixed
