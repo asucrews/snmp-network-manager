@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.10] - 2026-12-22
+
+### 🐛 Fixed
+- 🗺️ **AP Uplink Registry Fallback (`topology.py`)**: Extracted Step 5.5 into `apply_ap_uplink_overrides()` and `find_uplink_parent_node()`, and added a Home Assistant device registry MAC lookup fallback via `get_device_by_mac()` when no topology node carries the uplink MAC directly, matching any node with that `device_id` while preserving self-link guards and existing `lldp`/`Uplink` edge shape.
+
 ## [0.1.9] - 2026-12-22
 
 ### 🐛 Fixed
