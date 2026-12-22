@@ -943,6 +943,61 @@ def resolve_lldp_local_port(
     return str(local_port), f"Port {local_port}", None
 
 
+_INFRA_ENDPOINT_NAME_RE = re.compile(
+    r"^(?:ap|switch)(?:[\s_-]|\d|$)|\bgateway\b"
+)
+
+
+def purge_infrastructure_endpoints(merged_nodes: dict, edges: list) -> list:
+    """Purge duplicate endpoint nodes that represent infrastructure devices.
+
+    Nodes marked with ``is_ap`` or ``is_gateway`` are preserved so Step 7 can
+    promote them, while still contributing their MAC to ``infra_macs_all``
+    so duplicate plain endpoints with the same MAC are removed.
+    """
+    infra_macs_all = set()
+    for node in merged_nodes.values():
+        attrs = node.get("attrs") or {}
+        if node.get("kind") == "device" or attrs.get("is_ap") or attrs.get("is_gateway"):
+            m = attrs.get("mac")
+            if m:
+                norm_m = normalize_mac(m)
+                if norm_m:
+                    infra_macs_all.add(norm_m)
+
+    purged_nids = set()
+    for nid in list(merged_nodes.keys()):
+        node = merged_nodes[nid]
+        attrs = node.get("attrs") or {}
+        if node.get("kind") == "endpoint" and not attrs.get("is_ap") and not attrs.get("is_gateway"):
+            m = normalize_mac(attrs.get("mac"))
+            raw_name = attrs.get("name")
+            name_lower = (
+                ""
+                if raw_name is None or isinstance(raw_name, bool)
+                else str(raw_name).strip().lower()
+            )
+            is_infra = bool(m and m in infra_macs_all) or bool(
+                name_lower and _INFRA_ENDPOINT_NAME_RE.search(name_lower)
+            )
+            if is_infra:
+                _LOGGER.info(
+                    "Purging duplicate endpoint node %s (%s) representing infrastructure device",
+                    nid,
+                    raw_name,
+                )
+                del merged_nodes[nid]
+                purged_nids.add(nid)
+
+    if purged_nids:
+        edges = [
+            e
+            for e in edges
+            if e.get("src") not in purged_nids and e.get("dst") not in purged_nids
+        ]
+    return edges
+
+
 class TopologyEngine:
     """Manages topology discovery and graph construction."""
 
@@ -2369,22 +2424,7 @@ class TopologyEngine:
             _LOGGER.error("Error during AP mesh override: %s", mesh_err)
 
         # 5.6 Infrastructure Endpoint Purge: Ensure no AP or Switch MAC ever exists as an endpoint
-        infra_macs_all = set()
-        for nid, node in merged_nodes.items():
-            if node.get("kind") == "device" or node.get("attrs", {}).get("is_ap") or node.get("attrs", {}).get("is_gateway"):
-                m = node.get("attrs", {}).get("mac")
-                if m:
-                    infra_macs_all.add(normalize_mac(m))
-        for nid in list(merged_nodes.keys()):
-            node = merged_nodes[nid]
-            if node.get("kind") == "endpoint":
-                m = normalize_mac(node.get("attrs", {}).get("mac"))
-                name = normalize_name(node.get("attrs", {}).get("name", ""))
-                is_infra = (m and m in infra_macs_all) or (name and (name.startswith("ap") or name.startswith("switch") or "gateway" in name))
-                if is_infra:
-                    _LOGGER.info("Purging duplicate endpoint node %s (%s) representing infrastructure device", nid, node.get("attrs", {}).get("name"))
-                    del merged_nodes[nid]
-                    edges = [e for e in edges if e.get("src") != nid and e.get("dst") != nid]
+        edges = purge_infrastructure_endpoints(merged_nodes, edges)
 
         # 7. Rename ALL AP nodes to "device:ap:..." to satisfy card layout first
         for nid, node in list(merged_nodes.items()):
