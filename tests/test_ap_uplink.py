@@ -320,6 +320,166 @@ class TestApUplinkOverrides(unittest.TestCase):
 
         self.assertEqual(result_edges, [existing_edge])
 
+    def test_registry_fallback_skips_endpoint_nodes_sharing_device_id(self):
+        ap_nid = "endpoint:AA:BB:CC:DD:EE:01"
+        client_nid = "endpoint:99:88:77:66:55:44"
+        conn_mac = topology_mod.dr.CONNECTION_NETWORK_MAC
+        merged_nodes = {
+            ap_nid: {
+                "kind": "endpoint",
+                "attrs": {
+                    "name": "Office AP",
+                    "mac": "AA:BB:CC:DD:EE:01",
+                    "is_ap": True,
+                    "device_id": "ap_dev_1",
+                },
+            },
+            client_nid: {
+                "kind": "endpoint",
+                "attrs": {
+                    "name": "Workstation",
+                    "mac": "99:88:77:66:55:44",
+                    "device_id": "gw_dev_1",
+                },
+            },
+        }
+        existing_edge = {"kind": "fdb", "src": ap_nid, "dst": "device:Switch-1", "attrs": {}}
+        edges = [existing_edge]
+        dev_reg = _FakeDeviceRegistry([
+            _FakeDevice("ap_dev_1", "Office AP", {(conn_mac, "aa:bb:cc:dd:ee:01")}),
+            _FakeDevice("gw_dev_1", "Gateway", {(conn_mac, "66:77:88:99:aa:bb")}),
+        ])
+        ent_reg = _FakeEntityRegistry(
+            [_FakeEntityEntry("sensor.office_ap_uplink_mac", "ap_dev_1")]
+        )
+
+        result_edges = self._run_override(
+            merged_nodes,
+            edges,
+            dev_reg,
+            ent_reg,
+            {"sensor.office_ap_uplink_mac": "66:77:88:99:aa:bb"},
+        )
+
+        self.assertEqual(result_edges, [existing_edge])
+
+    def test_registry_fallback_skips_ap_own_node_and_picks_device_node(self):
+        ap_nid = "endpoint:AA:BB:CC:DD:EE:01"
+        parent_nid = "device:Parent-Switch"
+        conn_mac = topology_mod.dr.CONNECTION_NETWORK_MAC
+        merged_nodes = {
+            ap_nid: {
+                "kind": "endpoint",
+                "attrs": {
+                    "name": "Office AP",
+                    "mac": None,
+                    "is_ap": True,
+                    "device_id": "shared_dev_1",
+                },
+            },
+            parent_nid: {
+                "kind": "device",
+                "attrs": {
+                    "name": "Parent Switch",
+                    "mac": None,
+                    "device_id": "shared_dev_1",
+                },
+            },
+        }
+        dev_reg = _FakeDeviceRegistry([
+            _FakeDevice("shared_dev_1", "Parent Switch", {(conn_mac, "66:77:88:99:aa:bb")}),
+        ])
+        ent_reg = _FakeEntityRegistry(
+            [_FakeEntityEntry("sensor.office_ap_uplink_mac", "shared_dev_1")]
+        )
+
+        result_edges = self._run_override(
+            merged_nodes,
+            [],
+            dev_reg,
+            ent_reg,
+            {"sensor.office_ap_uplink_mac": "66:77:88:99:aa:bb"},
+        )
+
+        self.assertEqual(
+            result_edges,
+            [
+                {
+                    "kind": "lldp",
+                    "src": parent_nid,
+                    "dst": ap_nid,
+                    "attrs": {"type": "ethernet", "bridge_port": "Uplink"},
+                }
+            ],
+        )
+
+    def test_second_pass_after_device_re_tie_and_idempotent(self):
+        ap_nid = "device:ap:AABBCCDDEE01"
+        gw_nid = "device:Gateway"
+        conn_mac = topology_mod.dr.CONNECTION_NETWORK_MAC
+        merged_nodes = {
+            ap_nid: {
+                "kind": "device",
+                "attrs": {
+                    "name": "Office AP",
+                    "mac": "AA:BB:CC:DD:EE:01",
+                    "is_ap": True,
+                    "device_id": "ap_dev_1",
+                },
+            },
+            gw_nid: {
+                "kind": "device",
+                "attrs": {
+                    "name": "Gateway",
+                    "mac": None,
+                    "is_gateway": True,
+                    "device_id": "dev_x",
+                },
+            },
+        }
+        client_edge = {
+            "kind": "fdb",
+            "src": "endpoint:11:22:33:44:55:66",
+            "dst": ap_nid,
+            "attrs": {"type": "wifi"},
+        }
+        dev_reg = _FakeDeviceRegistry([
+            _FakeDevice("ap_dev_1", "Office AP", {(conn_mac, "aa:bb:cc:dd:ee:01")}),
+            _FakeDevice("dev_x", "Gateway"),
+            _FakeDevice("dev_y", "Gateway", {(conn_mac, "66:77:88:99:aa:bb")}),
+        ])
+        ent_reg = _FakeEntityRegistry(
+            [_FakeEntityEntry("sensor.office_ap_uplink_mac", "ap_dev_1")]
+        )
+        states = {"sensor.office_ap_uplink_mac": "66:77:88:99:aa:bb"}
+
+        # First pass (Step 5.5): Gateway still tied to dev_x -> no uplink edge yet
+        edges_pass_1 = self._run_override(
+            merged_nodes, [client_edge], dev_reg, ent_reg, states
+        )
+        self.assertEqual(edges_pass_1, [client_edge])
+
+        # Simulate Step 7.5 correlation re-tying Gateway to MAC-owning dev_y
+        merged_nodes[gw_nid]["attrs"]["device_id"] = "dev_y"
+
+        # Second pass (post-7.5): uplink edge is created
+        edges_pass_2 = self._run_override(
+            merged_nodes, edges_pass_1, dev_reg, ent_reg, states
+        )
+        expected_uplink = {
+            "kind": "lldp",
+            "src": gw_nid,
+            "dst": ap_nid,
+            "attrs": {"type": "ethernet", "bridge_port": "Uplink"},
+        }
+        self.assertEqual(edges_pass_2, [client_edge, expected_uplink])
+
+        # Third pass (already linked): idempotent, exactly one uplink edge
+        edges_pass_3 = self._run_override(
+            merged_nodes, edges_pass_2, dev_reg, ent_reg, states
+        )
+        self.assertEqual(edges_pass_3, [client_edge, expected_uplink])
+
 
 if __name__ == "__main__":
     unittest.main()
