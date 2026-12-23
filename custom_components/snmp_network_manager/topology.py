@@ -1148,6 +1148,86 @@ def purge_infrastructure_endpoints(merged_nodes: dict, edges: list) -> list:
     return edges
 
 
+def recheck_stored_ap_nodes(merged_nodes: dict, edges: list, dev_reg) -> list:
+    """Demote stored AP nodes whose linked HA device no longer qualifies as an AP.
+
+    Switches, gateways, nodes without a linked HA device, and nodes whose HA
+    device is missing or still passes AP detection are left untouched.
+    """
+    id_map: dict[str, str] = {}
+
+    for nid, node in list(merged_nodes.items()):
+        attrs = node.get("attrs")
+        if not isinstance(attrs, dict) or not attrs.get("is_ap"):
+            continue
+        if attrs.get("is_gateway") or attrs.get("integration") == "snmp_switch_manager":
+            continue
+
+        device_id = attrs.get("device_id")
+        if not device_id or dev_reg is None:
+            continue
+
+        if hasattr(dev_reg, "async_get"):
+            device = dev_reg.async_get(device_id)
+        else:
+            devices = getattr(dev_reg, "devices", None)
+            if isinstance(devices, dict):
+                device = devices.get(device_id)
+            elif devices is not None:
+                device = next((d for d in devices if getattr(d, "id", None) == device_id), None)
+            else:
+                device = None
+
+        if device is None:
+            continue
+
+        if is_access_point_device(device) or is_access_point_name(attrs.get("name")):
+            continue
+
+        attrs.pop("is_ap", None)
+        node["kind"] = "endpoint"
+
+        raw_mac = attrs.get("mac")
+        if not raw_mac and str(nid).startswith("device:ap:"):
+            raw_mac = str(nid).split(":", 2)[2]
+        formatted_mac = parse_mac(raw_mac)
+        if not formatted_mac:
+            continue
+
+        if not attrs.get("mac"):
+            attrs["mac"] = formatted_mac
+
+        new_nid = f"endpoint:{formatted_mac}"
+        if new_nid == nid:
+            continue
+
+        if new_nid in merged_nodes:
+            existing = merged_nodes[new_nid]
+            existing_attrs = existing.setdefault("attrs", {})
+            for k, v in attrs.items():
+                if v and not existing_attrs.get(k):
+                    existing_attrs[k] = v
+            if attrs.get("state") == "up":
+                existing_attrs["state"] = "up"
+            del merged_nodes[nid]
+        else:
+            merged_nodes[new_nid] = node
+            del merged_nodes[nid]
+
+        id_map[nid] = new_nid
+
+    if id_map:
+        for edge in edges:
+            src = edge.get("src")
+            dst = edge.get("dst")
+            if src in id_map:
+                edge["src"] = id_map[src]
+            if dst in id_map:
+                edge["dst"] = id_map[dst]
+
+    return edges
+
+
 class TopologyEngine:
     """Manages topology discovery and graph construction."""
 
@@ -2245,6 +2325,8 @@ class TopologyEngine:
                 
 
             
+        edges = recheck_stored_ap_nodes(merged_nodes, edges, dev_reg)
+
         # 5. Generic Wireless Client Association: Map WiFi clients using live HA states across any router/AP integration
         wireless_overrides = 0
         try:
