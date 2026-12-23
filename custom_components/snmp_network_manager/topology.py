@@ -1151,6 +1151,219 @@ def find_switch_node(
     return None
 
 
+def _is_mac_shaped(clean_mac: str) -> bool:
+    """Return True if ``clean_mac`` is a 12-character uppercase hex MAC."""
+    return bool(clean_mac and re.fullmatch(r"[0-9A-F]{12}", clean_mac))
+
+
+def _resolve_switch_port_name(
+    switch_data: dict | None,
+    switch_nid: str,
+    switch_node: dict,
+    switch_port: int,
+) -> str:
+    """Resolve a switch's ifName (or ifDescr fallback) for ``switch_port``."""
+    fallback = str(switch_port)
+    if not switch_data:
+        return fallback
+
+    s_data = None
+    candidate_names: list[str] = []
+    if switch_nid.startswith("device:"):
+        candidate_names.append(switch_nid.split(":", 1)[1])
+    node_name = (switch_node.get("attrs") or {}).get("name")
+    if node_name:
+        candidate_names.append(str(node_name))
+
+    for cand in candidate_names:
+        if cand in switch_data:
+            s_data = switch_data[cand]
+            break
+
+    if s_data is None:
+        norm_candidates = {
+            normalize_name(c) for c in candidate_names if normalize_name(c)
+        }
+        if norm_candidates:
+            for key, val in switch_data.items():
+                if normalize_name(key) in norm_candidates:
+                    s_data = val
+                    break
+
+    if not isinstance(s_data, dict):
+        return fallback
+
+    for key in ("if_names", "if_descrs"):
+        port_entries = s_data.get(key)
+        if isinstance(port_entries, dict):
+            val = port_entries.get(switch_port)
+            if val is None:
+                val = port_entries.get(fallback)
+            if val is not None:
+                val_str = str(val).strip()
+                if val_str:
+                    return val_str
+            continue
+        for item in port_entries or ():
+            if not isinstance(item, (tuple, list)) or len(item) < 2:
+                continue
+            oid_str, val = item[0], item[1]
+            parts = str(oid_str).split(".")
+            if not parts:
+                continue
+            try:
+                if int(parts[-1]) == switch_port and val is not None:
+                    val_str = str(val).strip()
+                    if val_str:
+                        return val_str
+            except ValueError:
+                continue
+
+    return fallback
+
+
+def apply_wired_tracker_edges(
+    merged_nodes: dict,
+    edges: list,
+    states: list,
+    dev_reg: dr.DeviceRegistry | None,
+    switch_data: dict | None = None,
+    known_macs: set[str] | None = None,
+    active_macs: set[str] | None = None,
+) -> list:
+    """Map wired hosts to switches using HA ``device_tracker`` state attributes.
+
+    SNMP FDB wins: a host with any live (non-historical, non-``via``) FDB edge
+    keeps its SNMP edge. Earlier ``via: ha_tracker`` edges and historical edges
+    for the matched host are replaced idempotently.
+    """
+    infra_macs: set[str] = set()
+    for node in merged_nodes.values():
+        n_attrs = node.get("attrs") or {}
+        if (
+            node.get("kind") == "device"
+            or n_attrs.get("is_ap")
+            or n_attrs.get("is_gateway")
+        ):
+            m = n_attrs.get("mac")
+            if m:
+                norm_m = normalize_mac(m)
+                if norm_m:
+                    infra_macs.add(norm_m)
+    for m in known_macs or ():
+        norm_m = normalize_mac(m)
+        if norm_m:
+            infra_macs.add(norm_m)
+
+    for state in states or ():
+        entity_id = getattr(state, "entity_id", "") or ""
+        if not entity_id.startswith("device_tracker."):
+            continue
+        if getattr(state, "state", None) not in ("home", "up"):
+            continue
+
+        s_attrs = getattr(state, "attributes", None) or {}
+        is_wired = (
+            s_attrs.get("is_wired") is True
+            or s_attrs.get("connection_type") == "wired"
+            or s_attrs.get("network_type") == "wired"
+        )
+        if not is_wired:
+            continue
+
+        clean_switch_mac = normalize_mac(s_attrs.get("switch_mac"))
+        if not _is_mac_shaped(clean_switch_mac):
+            continue
+
+        switch_port = s_attrs.get("switch_port")
+        if isinstance(switch_port, bool) or not isinstance(switch_port, int):
+            continue
+
+        client_mac = s_attrs.get("mac")
+        clean_c_mac = normalize_mac(client_mac)
+        if not _is_mac_shaped(clean_c_mac) or clean_c_mac in infra_macs:
+            continue
+
+        switch_nid = find_switch_node(
+            merged_nodes,
+            dev_reg,
+            clean_switch_mac,
+            switch_name=s_attrs.get("switch_name"),
+        )
+        if not switch_nid:
+            continue
+
+        client_nid = None
+        for nid, node in merged_nodes.items():
+            if normalize_mac((node.get("attrs") or {}).get("mac")) == clean_c_mac:
+                client_nid = nid
+                break
+
+        if client_nid is not None:
+            has_live_snmp_fdb = any(
+                e.get("kind") == "fdb"
+                and e.get("src") == client_nid
+                and not (e.get("attrs") or {}).get("is_historical")
+                and (e.get("attrs") or {}).get("via") != "ha_tracker"
+                for e in edges
+            )
+            if has_live_snmp_fdb:
+                if active_macs is not None:
+                    active_macs.add(clean_c_mac)
+                continue
+
+        if not client_nid:
+            formatted_mac = parse_mac(client_mac) or str(client_mac).upper()
+            client_nid = f"endpoint:{formatted_mac}"
+            client_name = (
+                s_attrs.get("host_name")
+                or s_attrs.get("friendly_name")
+                or formatted_mac
+            )
+            merged_nodes[client_nid] = {
+                "kind": "endpoint",
+                "attrs": {
+                    "name": format_friendly_name(client_name),
+                    "mac": formatted_mac,
+                    "ip": s_attrs.get("ip") or s_attrs.get("ip_address") or "Unknown",
+                    "state": "up",
+                },
+            }
+        else:
+            merged_nodes[client_nid].setdefault("attrs", {})["state"] = "up"
+
+        if active_macs is not None:
+            active_macs.add(clean_c_mac)
+
+        edges = [
+            e
+            for e in edges
+            if not (
+                e.get("src") == client_nid
+                and (
+                    (e.get("attrs") or {}).get("via") == "ha_tracker"
+                    or (e.get("attrs") or {}).get("is_historical")
+                )
+            )
+        ]
+
+        port_label = _resolve_switch_port_name(
+            switch_data, switch_nid, merged_nodes[switch_nid], switch_port
+        )
+        edges.append({
+            "kind": "fdb",
+            "src": client_nid,
+            "dst": switch_nid,
+            "attrs": {
+                "bridge_port": port_label,
+                "port_name": port_label,
+                "via": "ha_tracker",
+            },
+        })
+
+    return edges
+
+
 def apply_ap_uplink_overrides(
     hass: HomeAssistant,
     merged_nodes: dict,
@@ -2779,7 +2992,21 @@ class TopologyEngine:
                     _LOGGER.info("Mapped %d Aruba Instant wireless clients to their associated APs", aruba_mapped)
         except Exception as e:
             _LOGGER.error("Error during Aruba Instant wireless mapping: %s", e)
-            
+
+        # 5.3 Wired Host Tracker Mapping: Map wired hosts via HA device_tracker attributes
+        try:
+            edges = apply_wired_tracker_edges(
+                merged_nodes,
+                edges,
+                self.hass.states.async_all(),
+                dev_reg,
+                switch_data=switch_data,
+                known_macs=known_macs,
+                active_macs=active_macs,
+            )
+        except Exception as wired_err:
+            _LOGGER.error("Error during wired host tracker mapping: %s", wired_err)
+
         # 5.5 AP Uplink/Mesh Overrides: Use _uplink_mac sensors from HA to map AP parent uplinks
         try:
             edges = apply_ap_uplink_overrides(
@@ -2988,6 +3215,20 @@ class TopologyEngine:
             )
         except Exception as mesh_err:
             _LOGGER.error("Error during AP mesh override: %s", mesh_err)
+
+        # Re-run Wired Host Tracker Mapping after Step 7.5 device correlation
+        try:
+            edges = apply_wired_tracker_edges(
+                merged_nodes,
+                edges,
+                self.hass.states.async_all(),
+                dev_reg,
+                switch_data=switch_data,
+                known_macs=known_macs,
+                active_macs=active_macs,
+            )
+        except Exception as wired_err:
+            _LOGGER.error("Error during wired host tracker mapping: %s", wired_err)
 
         # 7.6 Apply Config Flow Exclusions
         exclude_macs = {normalize_mac(m) for m in str(options.get("exclude_macs", "")).split(",") if m.strip()}
