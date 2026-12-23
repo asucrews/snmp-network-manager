@@ -976,6 +976,54 @@ def resolve_lldp_local_port(
     return str(local_port), f"Port {local_port}", None
 
 
+def get_uplink_candidate_device_ids(
+    dev_reg: dr.DeviceRegistry | None,
+    parent_mac: str,
+) -> tuple[set[str], set[str]]:
+    """Return (owner_ids, one_hop_sibling_ids) for a parent uplink MAC.
+
+    Builds a MAC-to-devices index in one pass over ``dev_reg.devices``.
+    Owners are all devices holding ``parent_mac`` as a MAC connection;
+    siblings are distinct devices sharing any MAC connection with an owner
+    (one hop only, no transitive expansion).
+    """
+    clean_mac = normalize_mac(parent_mac)
+    if dev_reg is None or not clean_mac:
+        return set(), set()
+
+    mac_to_devs: dict[str, set[str]] = {}
+    dev_macs: dict[str, set[str]] = {}
+
+    for dev in getattr(dev_reg, "devices", None) or ():
+        dev_id = getattr(dev, "id", None)
+        if not dev_id:
+            continue
+        for conn in getattr(dev, "connections", None) or ():
+            if not isinstance(conn, (tuple, list)) or len(conn) < 2:
+                continue
+            c_type, c_val = conn[0], conn[1]
+            if c_type not in (dr.CONNECTION_NETWORK_MAC, "mac") or c_val is None:
+                continue
+            norm_conn_mac = normalize_mac(c_val)
+            if not norm_conn_mac:
+                continue
+            mac_to_devs.setdefault(norm_conn_mac, set()).add(dev_id)
+            dev_macs.setdefault(dev_id, set()).add(norm_conn_mac)
+
+    owner_ids = set(mac_to_devs.get(clean_mac, ()))
+    if not owner_ids:
+        return set(), set()
+
+    sibling_ids: set[str] = set()
+    for owner_id in owner_ids:
+        for owner_mac in dev_macs.get(owner_id, ()):
+            for cand_id in mac_to_devs.get(owner_mac, ()):
+                if cand_id not in owner_ids:
+                    sibling_ids.add(cand_id)
+
+    return owner_ids, sibling_ids
+
+
 def find_uplink_parent_node(
     merged_nodes: dict,
     dev_reg: dr.DeviceRegistry | None,
@@ -985,8 +1033,9 @@ def find_uplink_parent_node(
     """Find the topology node ID matching an uplink MAC.
 
     Matches node ``attrs.mac`` first, then falls back to looking up the MAC
-    in the HA device registry and matching a qualifying infrastructure node
-    with that ``device_id``.
+    in the HA device registry (owners first, then one-hop MAC siblings) and
+    returning the best qualifying infrastructure node with a matching
+    ``device_id``.
     """
     clean_parent_mac = normalize_mac(parent_mac)
     if not clean_parent_mac:
@@ -998,20 +1047,38 @@ def find_uplink_parent_node(
             return possible_nid
 
     if dev_reg is not None:
-        parent_dev = get_device_by_mac(dev_reg, clean_parent_mac)
-        if parent_dev is not None:
-            for possible_nid, possible_node in merged_nodes.items():
+        owner_ids, sibling_ids = get_uplink_candidate_device_ids(
+            dev_reg, clean_parent_mac
+        )
+        if owner_ids or sibling_ids:
+            best_nid: str | None = None
+            best_key: tuple[int, int, int] | None = None
+            for idx, (possible_nid, possible_node) in enumerate(merged_nodes.items()):
                 if ap_nid is not None and possible_nid == ap_nid:
                     continue
                 possible_attrs = possible_node.get("attrs") or {}
-                if possible_attrs.get("device_id") != parent_dev.id:
+                dev_id = possible_attrs.get("device_id")
+                if not dev_id:
                     continue
-                if (
-                    possible_node.get("kind") == "device"
-                    or possible_attrs.get("is_gateway")
-                    or possible_attrs.get("is_ap")
-                ):
-                    return possible_nid
+                if dev_id in owner_ids:
+                    tier_rank = 0
+                elif dev_id in sibling_ids:
+                    tier_rank = 1
+                else:
+                    continue
+
+                kind = possible_node.get("kind")
+                is_gateway = bool(possible_attrs.get("is_gateway"))
+                is_ap = bool(possible_attrs.get("is_ap"))
+                if not (kind == "device" or is_gateway or is_ap):
+                    continue
+
+                role_rank = 0 if (is_gateway or (kind == "device" and not is_ap)) else 1
+                cand_key = (tier_rank, role_rank, idx)
+                if best_key is None or cand_key < best_key:
+                    best_key = cand_key
+                    best_nid = possible_nid
+            return best_nid
 
     return None
 
