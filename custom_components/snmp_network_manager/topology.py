@@ -1148,11 +1148,19 @@ def purge_infrastructure_endpoints(merged_nodes: dict, edges: list) -> list:
     return edges
 
 
-def recheck_stored_ap_nodes(merged_nodes: dict, edges: list, dev_reg) -> list:
+def recheck_stored_ap_nodes(
+    merged_nodes: dict,
+    edges: list,
+    dev_reg,
+    fresh_ap_keys: set | None = None,
+) -> list:
     """Demote stored AP nodes whose linked HA device no longer qualifies as an AP.
 
-    Switches, gateways, nodes without a linked HA device, and nodes whose HA
-    device is missing or still passes AP detection are left untouched.
+    Switches, gateways, nodes flagged as APs during this poll (matched by node
+    id or upper-case MAC in ``fresh_ap_keys``), nodes without a linked HA
+    device, and nodes whose HA device is missing or still passes AP detection
+    are left untouched. Exact duplicate edges created by remapping are dropped,
+    keeping the first occurrence.
     """
     id_map: dict[str, str] = {}
 
@@ -1162,6 +1170,10 @@ def recheck_stored_ap_nodes(merged_nodes: dict, edges: list, dev_reg) -> list:
             continue
         if attrs.get("is_gateway") or attrs.get("integration") == "snmp_switch_manager":
             continue
+        if fresh_ap_keys:
+            mac_upper = str(attrs.get("mac") or "").upper()
+            if nid in fresh_ap_keys or (mac_upper and mac_upper in fresh_ap_keys):
+                continue
 
         device_id = attrs.get("device_id")
         if not device_id or dev_reg is None:
@@ -1217,13 +1229,33 @@ def recheck_stored_ap_nodes(merged_nodes: dict, edges: list, dev_reg) -> list:
         id_map[nid] = new_nid
 
     if id_map:
+        remapped_sigs: set[tuple[str | None, str | None, object]] = set()
         for edge in edges:
             src = edge.get("src")
             dst = edge.get("dst")
+            remapped = False
             if src in id_map:
                 edge["src"] = id_map[src]
+                remapped = True
             if dst in id_map:
                 edge["dst"] = id_map[dst]
+                remapped = True
+            if remapped:
+                edge_type = (edge.get("attrs") or {}).get("type")
+                remapped_sigs.add((edge.get("src"), edge.get("dst"), edge_type))
+
+        if remapped_sigs:
+            seen_remapped: set[tuple[str | None, str | None, object]] = set()
+            deduped_edges = []
+            for edge in edges:
+                edge_type = (edge.get("attrs") or {}).get("type")
+                sig = (edge.get("src"), edge.get("dst"), edge_type)
+                if sig in remapped_sigs:
+                    if sig in seen_remapped:
+                        continue
+                    seen_remapped.add(sig)
+                deduped_edges.append(edge)
+            edges = deduped_edges
 
     return edges
 
@@ -2325,7 +2357,16 @@ class TopologyEngine:
                 
 
             
-        edges = recheck_stored_ap_nodes(merged_nodes, edges, dev_reg)
+        fresh_ap_keys: set[str] = set()
+        for nid, node in nodes.items():
+            n_attrs = node.get("attrs")
+            if isinstance(n_attrs, dict) and n_attrs.get("is_ap"):
+                fresh_ap_keys.add(nid)
+                mac = n_attrs.get("mac")
+                if mac:
+                    fresh_ap_keys.add(str(mac).upper())
+
+        edges = recheck_stored_ap_nodes(merged_nodes, edges, dev_reg, fresh_ap_keys)
 
         # 5. Generic Wireless Client Association: Map WiFi clients using live HA states across any router/AP integration
         wireless_overrides = 0
