@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.1.11] - 2026-12-22
 
 ### 🐛 Fixed
-- 🗺️ **AP Device Keyword Matching (`topology.py`)**: Updated `is_access_point_device()` so single-word AP keywords (`wap`, `mesh`, `extender`, `repeater`, `booster`, `airport`) match whole `[a-z0-9]+` tokens rather than substrings, required `satellite` to match as a whole word alongside a networking token or manufacturer hint so voice satellites and unrelated devices (e.g., `Satellite1`, `Meshtastic`, `Swapit`) are not misclassified as access points, kept multi-word AP substring matches and existing AP model tokens/regexes, and added the `fwap` token so Firewalla access points remain detected when renamed.
+- 🗺️ **AP Device Keyword Matching (`topology.py`)**: Updated `is_access_point_device()` so single-word AP keywords (`wap`, `mesh`, `extender`, `repeater`, `booster`, `airport`) match whole `[a-z0-9]+` tokens rather than substrings, required `satellite` to match as a whole word alongside a networking token or manufacturer hint so voice satellites and unrelated devices (e.g., `Satellite1`, `Meshtastic`, `Swapit`) are not misclassified as access points, kept multi-word AP substring matches and existing AP model tokens/regexes, added the `fwap` token so Firewalla access points remain detected when renamed, and added `recheck_stored_ap_nodes()` to re-check saved AP flags on load and demote non-AP devices back to `endpoint:` nodes while remapping their edges.
 
 ## [0.1.10] - 2026-12-22
 
