@@ -944,12 +944,16 @@ def resolve_lldp_local_port(
 
 
 def find_uplink_parent_node(
-    merged_nodes: dict, dev_reg: dr.DeviceRegistry | None, parent_mac: str
+    merged_nodes: dict,
+    dev_reg: dr.DeviceRegistry | None,
+    parent_mac: str,
+    ap_nid: str | None = None,
 ) -> str | None:
     """Find the topology node ID matching an uplink MAC.
 
     Matches node ``attrs.mac`` first, then falls back to looking up the MAC
-    in the HA device registry and matching a node with that ``device_id``.
+    in the HA device registry and matching a qualifying infrastructure node
+    with that ``device_id``.
     """
     clean_parent_mac = normalize_mac(parent_mac)
     if not clean_parent_mac:
@@ -964,7 +968,16 @@ def find_uplink_parent_node(
         parent_dev = get_device_by_mac(dev_reg, clean_parent_mac)
         if parent_dev is not None:
             for possible_nid, possible_node in merged_nodes.items():
-                if (possible_node.get("attrs") or {}).get("device_id") == parent_dev.id:
+                if ap_nid is not None and possible_nid == ap_nid:
+                    continue
+                possible_attrs = possible_node.get("attrs") or {}
+                if possible_attrs.get("device_id") != parent_dev.id:
+                    continue
+                if (
+                    possible_node.get("kind") == "device"
+                    or possible_attrs.get("is_gateway")
+                    or possible_attrs.get("is_ap")
+                ):
                     return possible_nid
 
     return None
@@ -1012,10 +1025,17 @@ def apply_ap_uplink_overrides(
             if len(parent_mac) != 12:
                 continue
 
-            parent_nid = find_uplink_parent_node(merged_nodes, dev_reg, parent_mac)
+            parent_nid = find_uplink_parent_node(
+                merged_nodes, dev_reg, parent_mac, ap_nid=nid
+            )
             if parent_nid and parent_nid != nid:
-                # Remove existing uplink edges where this AP is the source
-                edges = [edge for edge in edges if edge["src"] != nid]
+                # Remove existing uplink edges for this AP (as src or lldp dst)
+                edges = [
+                    edge
+                    for edge in edges
+                    if edge.get("src") != nid
+                    and not (edge.get("kind") == "lldp" and edge.get("dst") == nid)
+                ]
 
                 # Add the new parent edge
                 is_parent_ap = (merged_nodes[parent_nid].get("attrs") or {}).get(
@@ -2669,6 +2689,14 @@ class TopologyEngine:
             else:
                 if "last_seen" not in attrs:
                     attrs["last_seen"] = time.time()
+
+        # Re-run AP Uplink/Mesh Overrides after Step 7.5 device correlation
+        try:
+            edges = apply_ap_uplink_overrides(
+                self.hass, merged_nodes, edges, dev_reg, ent_reg
+            )
+        except Exception as mesh_err:
+            _LOGGER.error("Error during AP mesh override: %s", mesh_err)
 
         # 7.6 Apply Config Flow Exclusions
         exclude_macs = {normalize_mac(m) for m in str(options.get("exclude_macs", "")).split(",") if m.strip()}
