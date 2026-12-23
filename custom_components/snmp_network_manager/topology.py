@@ -1083,6 +1083,74 @@ def find_uplink_parent_node(
     return None
 
 
+def find_switch_node(
+    merged_nodes: dict,
+    dev_reg: dr.DeviceRegistry | None,
+    switch_mac: str | None,
+    switch_name: str | None = None,
+) -> str | None:
+    """Find a non-AP ``kind == "device"`` switch node by MAC, registry, or name.
+
+    Lookup order:
+    1. A qualifying node whose ``attrs.mac`` matches ``switch_mac``.
+    2. Owners, then one-hop MAC siblings from ``get_uplink_candidate_device_ids``
+       matching a qualifying node's ``attrs.device_id`` (owners beat siblings).
+    3. A qualifying node whose normalized ``attrs.name`` matches ``switch_name``.
+    """
+    clean_switch_mac = normalize_mac(switch_mac)
+    if clean_switch_mac:
+        for nid, node in merged_nodes.items():
+            if node.get("kind") != "device":
+                continue
+            attrs = node.get("attrs") or {}
+            if attrs.get("is_ap"):
+                continue
+            if normalize_mac(attrs.get("mac")) == clean_switch_mac:
+                return nid
+
+        if dev_reg is not None:
+            owner_ids, sibling_ids = get_uplink_candidate_device_ids(
+                dev_reg, clean_switch_mac
+            )
+            if owner_ids or sibling_ids:
+                best_nid: str | None = None
+                best_key: tuple[int, int] | None = None
+                for idx, (nid, node) in enumerate(merged_nodes.items()):
+                    if node.get("kind") != "device":
+                        continue
+                    attrs = node.get("attrs") or {}
+                    if attrs.get("is_ap"):
+                        continue
+                    dev_id = attrs.get("device_id")
+                    if not dev_id:
+                        continue
+                    if dev_id in owner_ids:
+                        tier_rank = 0
+                    elif dev_id in sibling_ids:
+                        tier_rank = 1
+                    else:
+                        continue
+                    cand_key = (tier_rank, idx)
+                    if best_key is None or cand_key < best_key:
+                        best_key = cand_key
+                        best_nid = nid
+                if best_nid is not None:
+                    return best_nid
+
+    norm_switch_name = normalize_name(switch_name)
+    if norm_switch_name:
+        for nid, node in merged_nodes.items():
+            if node.get("kind") != "device":
+                continue
+            attrs = node.get("attrs") or {}
+            if attrs.get("is_ap"):
+                continue
+            if normalize_name(attrs.get("name")) == norm_switch_name:
+                return nid
+
+    return None
+
+
 def apply_ap_uplink_overrides(
     hass: HomeAssistant,
     merged_nodes: dict,
