@@ -1364,6 +1364,148 @@ def apply_wired_tracker_edges(
     return edges
 
 
+def _lookup_entity_entry(ent_reg: er.EntityRegistry | None, entity_id: str):
+    """Look up an entity registry entry across HA and test stubs."""
+    if ent_reg is None or not entity_id:
+        return None
+    if hasattr(ent_reg, "async_get"):
+        return ent_reg.async_get(entity_id)
+    entities = getattr(ent_reg, "entities", None)
+    if isinstance(entities, dict) or hasattr(entities, "get"):
+        return entities.get(entity_id)
+    for entry in entities or ():
+        if getattr(entry, "entity_id", None) == entity_id:
+            return entry
+    return None
+
+
+def _lookup_device_entry(dev_reg: dr.DeviceRegistry | None, device_id: str):
+    """Look up a device registry entry across HA and test stubs."""
+    if dev_reg is None or not device_id:
+        return None
+    if hasattr(dev_reg, "async_get"):
+        return dev_reg.async_get(device_id)
+    for dev in getattr(dev_reg, "devices", None) or ():
+        if getattr(dev, "id", None) == device_id:
+            return dev
+    return None
+
+
+def apply_switch_upstream_edges(
+    merged_nodes: dict,
+    edges: list,
+    states: list,
+    dev_reg: dr.DeviceRegistry | None,
+    ent_reg: er.EntityRegistry | None,
+) -> list:
+    """Add switch upstream LLDP edges from HA switch-status state attributes.
+
+    SNMP/LLDP wins: a switch with any non-``via`` LLDP edge (live or
+    historical) pointing to it keeps its SNMP parent. Earlier
+    ``via: ha_switch_status`` edges to that switch are replaced idempotently.
+    """
+    for state in states or ():
+        s_attrs = getattr(state, "attributes", None)
+        if not s_attrs or not hasattr(s_attrs, "get"):
+            continue
+
+        upstream_type_raw = s_attrs.get("upstream_type")
+        upstream_type = (
+            upstream_type_raw.strip().lower()
+            if isinstance(upstream_type_raw, str)
+            else ""
+        )
+        if upstream_type not in ("box", "switch", "ap"):
+            continue
+
+        clean_upstream_mac = normalize_mac(s_attrs.get("upstream_mac"))
+        if not _is_mac_shaped(clean_upstream_mac):
+            continue
+
+        switch_nid: str | None = None
+        entity_id = getattr(state, "entity_id", "") or ""
+        ent_entry = _lookup_entity_entry(ent_reg, entity_id)
+        dev_id = getattr(ent_entry, "device_id", None) if ent_entry is not None else None
+        if isinstance(dev_id, str) and dev_id:
+            dev = _lookup_device_entry(dev_reg, dev_id)
+            if dev is not None:
+                for conn in getattr(dev, "connections", None) or ():
+                    if not isinstance(conn, (tuple, list)) or len(conn) < 2:
+                        continue
+                    c_type, c_val = conn[0], conn[1]
+                    if c_type not in (dr.CONNECTION_NETWORK_MAC, "mac") or c_val is None:
+                        continue
+                    switch_nid = find_switch_node(merged_nodes, dev_reg, c_val)
+                    if switch_nid:
+                        break
+
+        if not switch_nid:
+            switch_name_attr = s_attrs.get("switch_name")
+            if isinstance(switch_name_attr, str) and switch_name_attr.strip():
+                switch_nid = find_switch_node(
+                    merged_nodes,
+                    dev_reg,
+                    None,
+                    switch_name=switch_name_attr,
+                )
+
+        if not switch_nid:
+            continue
+
+        has_snmp_lldp = any(
+            e.get("kind") == "lldp"
+            and e.get("dst") == switch_nid
+            and (e.get("attrs") or {}).get("via") != "ha_switch_status"
+            for e in edges
+        )
+        if has_snmp_lldp:
+            continue
+
+        parent_nid = find_uplink_parent_node(
+            merged_nodes, dev_reg, clean_upstream_mac, ap_nid=switch_nid
+        )
+        if not parent_nid or parent_nid == switch_nid:
+            continue
+
+        edges = [
+            e
+            for e in edges
+            if not (
+                e.get("dst") == switch_nid
+                and (e.get("attrs") or {}).get("via") == "ha_switch_status"
+            )
+        ]
+
+        upstream_port_raw = s_attrs.get("upstream_port")
+        upstream_port_str = (
+            str(upstream_port_raw).strip()
+            if upstream_port_raw is not None and not isinstance(upstream_port_raw, bool)
+            else ""
+        )
+        bridge_port = upstream_port_str or "Uplink"
+
+        edge_attrs: dict[str, str] = {
+            "type": "ethernet",
+            "bridge_port": bridge_port,
+            "port_name": bridge_port,
+            "via": "ha_switch_status",
+        }
+        uplink_port_raw = s_attrs.get("uplink_port")
+        if uplink_port_raw is not None and not isinstance(uplink_port_raw, bool):
+            uplink_port_str = str(uplink_port_raw).strip()
+            if uplink_port_str:
+                edge_attrs["local_port"] = uplink_port_str
+
+        edges.append({
+            "kind": "lldp",
+            "src": parent_nid,
+            "dst": switch_nid,
+            "attrs": edge_attrs,
+        })
+
+    return edges
+
+
 def apply_ap_uplink_overrides(
     hass: HomeAssistant,
     merged_nodes: dict,
@@ -3007,6 +3149,18 @@ class TopologyEngine:
         except Exception as wired_err:
             _LOGGER.error("Error during wired host tracker mapping: %s", wired_err)
 
+        # 5.4 Switch Upstream Fallback: Map switch uplinks via HA switch-status attributes
+        try:
+            edges = apply_switch_upstream_edges(
+                merged_nodes,
+                edges,
+                self.hass.states.async_all(),
+                dev_reg,
+                ent_reg,
+            )
+        except Exception as upstream_err:
+            _LOGGER.error("Error during switch upstream mapping: %s", upstream_err)
+
         # 5.5 AP Uplink/Mesh Overrides: Use _uplink_mac sensors from HA to map AP parent uplinks
         try:
             edges = apply_ap_uplink_overrides(
@@ -3229,6 +3383,18 @@ class TopologyEngine:
             )
         except Exception as wired_err:
             _LOGGER.error("Error during wired host tracker mapping: %s", wired_err)
+
+        # Re-run Switch Upstream Fallback after Step 7.5 device correlation
+        try:
+            edges = apply_switch_upstream_edges(
+                merged_nodes,
+                edges,
+                self.hass.states.async_all(),
+                dev_reg,
+                ent_reg,
+            )
+        except Exception as upstream_err:
+            _LOGGER.error("Error during switch upstream mapping: %s", upstream_err)
 
         # 7.6 Apply Config Flow Exclusions
         exclude_macs = {normalize_mac(m) for m in str(options.get("exclude_macs", "")).split(",") if m.strip()}
