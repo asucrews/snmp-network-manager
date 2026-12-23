@@ -447,25 +447,58 @@ def is_access_point_device(dev) -> bool:
     """Determine if a Home Assistant device entry represents a wireless access point."""
     if not dev:
         return False
-    model = str(dev.model or "").lower()
-    manuf = str(dev.manufacturer or "").lower()
-    name = str(dev.name_by_user or dev.name or "").lower()
+    model = str(getattr(dev, "model", None) or "").lower()
+    manuf = str(getattr(dev, "manufacturer", None) or "").lower()
+    name = str(getattr(dev, "name_by_user", None) or getattr(dev, "name", None) or "").lower()
 
-    # Generic keywords indicating access point or wireless mesh node
-    ap_keywords = [
-        "access point", "accesspoint", "wap", "a.p.", "wireless-ap", "wireless ap",
-        "mesh", "extender", "repeater", "booster", "satellite", "airport"
-    ]
-    if any(k in model or k in name or k in manuf for k in ap_keywords):
+    # Multi-word keywords stay substring matches across model, name, and manufacturer.
+    multi_word_keywords = (
+        "access point",
+        "accesspoint",
+        "wireless-ap",
+        "wireless ap",
+        "a.p.",
+    )
+    if any(k in model or k in name or k in manuf for k in multi_word_keywords):
         return True
+
+    # Single-word keywords match whole [a-z0-9]+ tokens to avoid false positives like "Swapit" or "Meshtastic".
+    all_words = set(re.findall(r"[a-z0-9]+", f"{model} {name} {manuf}"))
+    single_word_keywords = {
+        "wap",
+        "mesh",
+        "extender",
+        "repeater",
+        "booster",
+        "airport",
+    }
+    if all_words & single_word_keywords:
+        return True
+
+    # "satellite" requires a whole-word match plus a networking hint on the same device.
+    if "satellite" in all_words:
+        network_tokens = {"mesh", "wifi", "orbi", "deco", "eero", "router", "ap", "velop"}
+        network_manufs = (
+            "netgear",
+            "tp-link",
+            "tplink",
+            "asus",
+            "linksys",
+            "eero",
+            "ubiquiti",
+            "google",
+            "nest",
+        )
+        if (all_words & network_tokens) or any(m in manuf for m in network_manufs):
+            return True
 
     combined = f"{model} {name}"
-    # Word-boundary check for standalone "ap"/"iap" or common AP prefixes (eap, uap, wap, etc.)
-    words = set(re.findall(r'[a-z0-9]+', combined))
-    if any(w in words for w in ("ap", "iap", "eap", "uap", "wap", "aimesh", "deco", "orbi")):
+    # Word-boundary check for standalone "ap"/"iap" or common AP prefixes (eap, uap, wap, fwap, etc.)
+    words = set(re.findall(r"[a-z0-9]+", combined))
+    if any(w in words for w in ("ap", "iap", "eap", "uap", "wap", "fwap", "aimesh", "deco", "orbi")):
         return True
 
-    if re.search(r'\b(?:i?ap|eap|uap|wap)\d{2,4}\b', combined):
+    if re.search(r"\b(?:i?ap|eap|uap|wap)\d{2,4}\b", combined):
         return True
 
     return False
