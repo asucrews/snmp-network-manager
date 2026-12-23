@@ -370,6 +370,88 @@ class TestRecheckStoredApNodes(unittest.TestCase):
         self.assertEqual(merged_nodes[existing_id]["attrs"]["state"], "up")
         self.assertEqual(edges[0]["src"], existing_id)
 
+    def test_fresh_ap_node_kept_by_id_or_mac_even_with_non_ap_device(self):
+        by_id_nid = "device:LLDP-AP-1"
+        by_mac_nid = "device:ap:AABBCCDDEE05"
+        merged_nodes = {
+            by_id_nid: {
+                "kind": "device",
+                "attrs": {
+                    "name": "LLDP-AP-1",
+                    "mac": "AA:BB:CC:DD:EE:10",
+                    "device_id": "plain_dev_1",
+                    "is_ap": True,
+                },
+            },
+            by_mac_nid: {
+                "kind": "device",
+                "attrs": {
+                    "name": "Ceiling Unit",
+                    "mac": "aa:bb:cc:dd:ee:05",
+                    "device_id": "plain_dev_2",
+                    "is_ap": True,
+                },
+            },
+        }
+        dev_reg = _FakeDeviceRegistry([
+            SimpleNamespace(id="plain_dev_1", model="GenericBox", manufacturer="Vendor", name="Unit 1", name_by_user=None),
+            SimpleNamespace(id="plain_dev_2", model="GenericBox", manufacturer="Vendor", name="Unit 2", name_by_user=None),
+        ])
+        fresh_ap_keys = {by_id_nid, "AA:BB:CC:DD:EE:05"}
+
+        edges = recheck_stored_ap_nodes(merged_nodes, [], dev_reg, fresh_ap_keys)
+
+        self.assertEqual(edges, [])
+        self.assertIn(by_id_nid, merged_nodes)
+        self.assertEqual(merged_nodes[by_id_nid]["kind"], "device")
+        self.assertTrue(merged_nodes[by_id_nid]["attrs"]["is_ap"])
+        self.assertIn(by_mac_nid, merged_nodes)
+        self.assertEqual(merged_nodes[by_mac_nid]["kind"], "device")
+        self.assertTrue(merged_nodes[by_mac_nid]["attrs"]["is_ap"])
+
+    def test_remap_drops_exact_duplicate_edge_and_preserves_unrelated_edges(self):
+        old_id = "device:ap:AABBCCDDEE06"
+        new_id = "endpoint:AA:BB:CC:DD:EE:06"
+        merged_nodes = {
+            old_id: {
+                "kind": "device",
+                "attrs": {
+                    "name": "Voice Satellite 4",
+                    "mac": "AA:BB:CC:DD:EE:06",
+                    "device_id": "speaker_dev",
+                    "is_ap": True,
+                },
+            },
+            new_id: {
+                "kind": "endpoint",
+                "attrs": {
+                    "name": "Voice Satellite 4",
+                    "mac": "AA:BB:CC:DD:EE:06",
+                },
+            },
+        }
+        existing_edge = {"kind": "fdb", "src": new_id, "dst": "device:AP-1", "attrs": {"type": "wifi"}}
+        remapped_dup_edge = {"kind": "fdb", "src": old_id, "dst": "device:AP-1", "attrs": {"type": "wifi", "extra": "dup"}}
+        different_type_edge = {"kind": "fdb", "src": old_id, "dst": "device:AP-1", "attrs": {"type": "ethernet"}}
+        unrelated_a = {"kind": "fdb", "src": "endpoint:11:22:33:44:55:66", "dst": "device:Switch", "attrs": {"type": "ethernet"}}
+        unrelated_b = {"kind": "lldp", "src": "endpoint:11:22:33:44:55:66", "dst": "device:Switch", "attrs": {"type": "ethernet"}}
+        edges = [existing_edge, unrelated_a, remapped_dup_edge, different_type_edge, unrelated_b]
+        dev_reg = _FakeDeviceRegistry([
+            SimpleNamespace(id="speaker_dev", model="Satellite1", manufacturer="FutureProofHomes", name="Voice Satellite 4", name_by_user=None),
+        ])
+
+        result = recheck_stored_ap_nodes(merged_nodes, edges, dev_reg)
+
+        self.assertEqual(
+            result,
+            [
+                existing_edge,
+                unrelated_a,
+                {"kind": "fdb", "src": new_id, "dst": "device:AP-1", "attrs": {"type": "ethernet"}},
+                unrelated_b,
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
