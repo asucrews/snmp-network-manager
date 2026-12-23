@@ -481,5 +481,344 @@ class TestApUplinkOverrides(unittest.TestCase):
         self.assertEqual(edges_pass_3, [client_edge, expected_uplink])
 
 
+class TestSharedMacUplinkParentNode(unittest.TestCase):
+    def test_node_mac_match_unchanged(self):
+        ap_nid = "device:ap:020000000101"
+        switch_nid = "device:Test-Switch"
+        merged_nodes = {
+            ap_nid: {
+                "kind": "device",
+                "attrs": {
+                    "name": "Test AP",
+                    "mac": "02:00:00:00:01:01",
+                    "is_ap": True,
+                    "device_id": "ap_dev",
+                },
+            },
+            switch_nid: {
+                "kind": "device",
+                "attrs": {
+                    "name": "Test Switch",
+                    "mac": "02:00:00:00:01:02",
+                },
+            },
+        }
+        dev_reg = _FakeDeviceRegistry()
+
+        result = topology_mod.find_uplink_parent_node(
+            merged_nodes, dev_reg, "02-00-00-00-01-02", ap_nid=ap_nid
+        )
+        self.assertEqual(result, switch_nid)
+
+    def test_direct_owner_match_including_multiple_owners(self):
+        ap_nid = "device:ap:020000000201"
+        gw_nid = "device:Test-Gateway"
+        merged_nodes = {
+            ap_nid: {
+                "kind": "device",
+                "attrs": {
+                    "name": "Test AP",
+                    "mac": "02:00:00:00:02:01",
+                    "is_ap": True,
+                    "device_id": "ap_dev",
+                },
+            },
+            gw_nid: {
+                "kind": "device",
+                "attrs": {
+                    "name": "Test Gateway",
+                    "mac": None,
+                    "is_gateway": True,
+                    "device_id": "owner_with_node",
+                },
+            },
+        }
+        dev_reg = _FakeDeviceRegistry([
+            _FakeDevice("owner_without_node", "Tracker Entry", {("mac", "02:00:00:00:02:99")}),
+            _FakeDevice("owner_with_node", "Gateway Entry", {("mac", "02:00:00:00:02:99")}),
+        ])
+
+        result = topology_mod.find_uplink_parent_node(
+            merged_nodes, dev_reg, "02:00:00:00:02:99", ap_nid=ap_nid
+        )
+        self.assertEqual(result, gw_nid)
+
+    def test_sibling_sharing_another_mac_matches_node_when_owner_has_none(self):
+        ap_nid = "device:ap:020000000301"
+        gw_nid = "device:Test-Router"
+        conn_mac = topology_mod.dr.CONNECTION_NETWORK_MAC
+        merged_nodes = {
+            ap_nid: {
+                "kind": "device",
+                "attrs": {
+                    "name": "Test AP",
+                    "mac": "02:00:00:00:03:01",
+                    "is_ap": True,
+                    "device_id": "ap_dev",
+                },
+            },
+            gw_nid: {
+                "kind": "device",
+                "attrs": {
+                    "name": "Test Router",
+                    "mac": None,
+                    "is_gateway": True,
+                    "device_id": "sibling_upnp_dev",
+                },
+            },
+        }
+        dev_reg = _FakeDeviceRegistry([
+            _FakeDevice("ap_dev", "Test AP", {(conn_mac, "02:00:00:00:03:01")}),
+            _FakeDevice(
+                "owner_ports_dev",
+                "Router Ports",
+                {
+                    (conn_mac, "02:00:00:00:03:10"),
+                    (conn_mac, "02:00:00:00:03:11"),
+                    ("mac", "02:00:00:00:03:12"),
+                },
+            ),
+            _FakeDevice("sibling_upnp_dev", "Router UPnP", {(conn_mac, "02:00:00:00:03:10")}),
+        ])
+
+        result = topology_mod.find_uplink_parent_node(
+            merged_nodes, dev_reg, "02:00:00:00:03:12", ap_nid=ap_nid
+        )
+        self.assertEqual(result, gw_nid)
+
+        ent_reg = _FakeEntityRegistry(
+            [_FakeEntityEntry("sensor.test_ap_uplink_mac", "ap_dev")]
+        )
+        hass = _FakeHass({"sensor.test_ap_uplink_mac": "02:00:00:00:03:12"})
+        with patch.object(
+            topology_mod.er,
+            "async_entries_for_device",
+            side_effect=lambda reg, did: [e for e in reg.entities if e.device_id == did],
+        ):
+            edges = topology_mod.apply_ap_uplink_overrides(
+                hass, merged_nodes, [], dev_reg, ent_reg
+            )
+
+        self.assertEqual(
+            edges,
+            [
+                {
+                    "kind": "lldp",
+                    "src": gw_nid,
+                    "dst": ap_nid,
+                    "attrs": {"type": "ethernet", "bridge_port": "Uplink"},
+                }
+            ],
+        )
+
+    def test_two_hops_away_returns_none(self):
+        ap_nid = "device:ap:020000000401"
+        far_nid = "device:Far-Switch"
+        conn_mac = topology_mod.dr.CONNECTION_NETWORK_MAC
+        merged_nodes = {
+            ap_nid: {
+                "kind": "device",
+                "attrs": {
+                    "name": "Test AP",
+                    "mac": "02:00:00:00:04:01",
+                    "is_ap": True,
+                    "device_id": "ap_dev",
+                },
+            },
+            far_nid: {
+                "kind": "device",
+                "attrs": {
+                    "name": "Far Switch",
+                    "mac": None,
+                    "device_id": "hop2_dev",
+                },
+            },
+        }
+        dev_reg = _FakeDeviceRegistry([
+            _FakeDevice(
+                "owner_dev",
+                "Owner",
+                {(conn_mac, "02:00:00:00:04:10"), (conn_mac, "02:00:00:00:04:11")},
+            ),
+            _FakeDevice(
+                "hop1_dev",
+                "Hop 1",
+                {(conn_mac, "02:00:00:00:04:11"), (conn_mac, "02:00:00:00:04:12")},
+            ),
+            _FakeDevice("hop2_dev", "Hop 2", {(conn_mac, "02:00:00:00:04:12")}),
+        ])
+
+        result = topology_mod.find_uplink_parent_node(
+            merged_nodes, dev_reg, "02:00:00:00:04:10", ap_nid=ap_nid
+        )
+        self.assertIsNone(result)
+
+    def test_skips_ap_itself_and_endpoint_nodes(self):
+        ap_nid = "device:ap:020000000501"
+        endpoint_nid = "endpoint:02:00:00:00:05:02"
+        conn_mac = topology_mod.dr.CONNECTION_NETWORK_MAC
+        merged_nodes = {
+            ap_nid: {
+                "kind": "device",
+                "attrs": {
+                    "name": "Test AP",
+                    "mac": "02:00:00:00:05:01",
+                    "is_ap": True,
+                    "device_id": "owner_dev",
+                },
+            },
+            endpoint_nid: {
+                "kind": "endpoint",
+                "attrs": {
+                    "name": "Test Endpoint",
+                    "mac": "02:00:00:00:05:02",
+                    "device_id": "sibling_dev",
+                },
+            },
+        }
+        dev_reg = _FakeDeviceRegistry([
+            _FakeDevice(
+                "owner_dev",
+                "Owner AP",
+                {(conn_mac, "02:00:00:00:05:10"), (conn_mac, "02:00:00:00:05:11")},
+            ),
+            _FakeDevice("sibling_dev", "Sibling Client", {(conn_mac, "02:00:00:00:05:11")}),
+        ])
+
+        result = topology_mod.find_uplink_parent_node(
+            merged_nodes, dev_reg, "02:00:00:00:05:10", ap_nid=ap_nid
+        )
+        self.assertIsNone(result)
+
+    def test_direct_owner_beats_sibling_regardless_of_order(self):
+        ap_nid = "device:ap:020000000601"
+        sibling_nid = "device:Sibling-Gateway"
+        owner_nid = "device:ap:020000000602"
+        conn_mac = topology_mod.dr.CONNECTION_NETWORK_MAC
+        merged_nodes = {
+            ap_nid: {
+                "kind": "device",
+                "attrs": {
+                    "name": "Test AP",
+                    "mac": "02:00:00:00:06:01",
+                    "is_ap": True,
+                    "device_id": "ap_dev",
+                },
+            },
+            sibling_nid: {
+                "kind": "device",
+                "attrs": {
+                    "name": "Sibling Gateway",
+                    "mac": None,
+                    "is_gateway": True,
+                    "device_id": "sibling_dev",
+                },
+            },
+            owner_nid: {
+                "kind": "endpoint",
+                "attrs": {
+                    "name": "Owner Mesh AP",
+                    "mac": None,
+                    "is_ap": True,
+                    "device_id": "owner_dev",
+                },
+            },
+        }
+        dev_reg = _FakeDeviceRegistry([
+            _FakeDevice(
+                "owner_dev",
+                "Owner Device",
+                {(conn_mac, "02:00:00:00:06:10"), (conn_mac, "02:00:00:00:06:11")},
+            ),
+            _FakeDevice("sibling_dev", "Sibling Gateway", {(conn_mac, "02:00:00:00:06:11")}),
+        ])
+
+        result = topology_mod.find_uplink_parent_node(
+            merged_nodes, dev_reg, "02:00:00:00:06:10", ap_nid=ap_nid
+        )
+        self.assertEqual(result, owner_nid)
+
+    def test_gateway_or_device_beats_is_ap_within_same_tier(self):
+        ap_nid = "device:ap:020000000701"
+        sibling_ap_nid = "device:ap:020000000702"
+        sibling_gw_nid = "device:Sibling-Gateway"
+        conn_mac = topology_mod.dr.CONNECTION_NETWORK_MAC
+        merged_nodes = {
+            ap_nid: {
+                "kind": "device",
+                "attrs": {
+                    "name": "Child AP",
+                    "mac": "02:00:00:00:07:01",
+                    "is_ap": True,
+                    "device_id": "ap_dev",
+                },
+            },
+            sibling_ap_nid: {
+                "kind": "device",
+                "attrs": {
+                    "name": "Other AP",
+                    "mac": None,
+                    "is_ap": True,
+                    "device_id": "sibling_ap_dev",
+                },
+            },
+            sibling_gw_nid: {
+                "kind": "device",
+                "attrs": {
+                    "name": "Gateway",
+                    "mac": None,
+                    "is_gateway": True,
+                    "device_id": "sibling_gw_dev",
+                },
+            },
+        }
+        dev_reg = _FakeDeviceRegistry([
+            _FakeDevice(
+                "owner_dev",
+                "Owner",
+                {(conn_mac, "02:00:00:00:07:10"), (conn_mac, "02:00:00:00:07:11")},
+            ),
+            _FakeDevice("sibling_ap_dev", "Other AP", {(conn_mac, "02:00:00:00:07:11")}),
+            _FakeDevice("sibling_gw_dev", "Gateway", {(conn_mac, "02:00:00:00:07:11")}),
+        ])
+
+        result = topology_mod.find_uplink_parent_node(
+            merged_nodes, dev_reg, "02:00:00:00:07:10", ap_nid=ap_nid
+        )
+        self.assertEqual(result, sibling_gw_nid)
+
+    def test_preserves_merged_nodes_order_on_tie_and_handles_empty_inputs(self):
+        first_nid = "device:First-Switch"
+        second_nid = "device:Second-Switch"
+        merged_nodes = {
+            first_nid: {
+                "kind": "device",
+                "attrs": {"name": "First Switch", "mac": None, "device_id": "sib_1"},
+            },
+            second_nid: {
+                "kind": "device",
+                "attrs": {"name": "Second Switch", "mac": None, "device_id": "sib_2"},
+            },
+        }
+        dev_reg = _FakeDeviceRegistry([
+            _FakeDevice("owner_dev", "Owner", {("mac", "02:00:00:00:08:10"), ("mac", "02:00:00:00:08:11")}),
+            _FakeDevice("sib_1", "First Switch", {("mac", "02:00:00:00:08:11")}),
+            _FakeDevice("sib_2", "Second Switch", {("mac", "02:00:00:00:08:11")}),
+        ])
+
+        self.assertEqual(
+            topology_mod.find_uplink_parent_node(merged_nodes, dev_reg, "02:00:00:00:08:10"),
+            first_nid,
+        )
+        self.assertEqual(
+            topology_mod.get_uplink_candidate_device_ids(None, "02:00:00:00:08:10"),
+            (set(), set()),
+        )
+        self.assertEqual(
+            topology_mod.get_uplink_candidate_device_ids(dev_reg, ""),
+            (set(), set()),
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
