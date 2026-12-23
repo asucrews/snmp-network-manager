@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.12] - 2026-12-22
+
+### 🐛 Fixed
+- 🗺️ **Shared-MAC Sibling AP Uplink Fallback (`topology.py`)**: Added `get_uplink_candidate_device_ids()` and updated `find_uplink_parent_node()` to collect all Home Assistant devices owning the uplink MAC plus one-hop sibling devices that share any MAC connection with an owner, ranking direct owners ahead of one-hop siblings and `device`/`is_gateway` nodes ahead of `is_ap` nodes while keeping the existing `ap_nid` and infrastructure-node filters.
+
 ## [0.1.11] - 2026-12-22
 
 ### 🐛 Fixed
