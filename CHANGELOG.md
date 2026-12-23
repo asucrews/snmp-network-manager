@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.13] - 2026-12-23
+
+### ✨ Added
+- 🗺️ **Wired Host Edges from Tracker Attributes (`topology.py`)**: Wired hosts reported by a `device_tracker` with `is_wired`, `switch_mac` and an integer `switch_port` now get a host-to-switch edge on that port (using the switch's ifName when known), creating an endpoint node for unknown hosts. SNMP forwarding-table edges take precedence; historical edges are replaced.
+- 🗺️ **Switch Upstream Fallback from Switch Status (`topology.py`)**: A switch with no SNMP/LLDP parent now gets an upstream edge from the `upstream_mac`, `upstream_port` and `uplink_port` attributes of its switch-status entity. Added `find_switch_node()` to resolve switch nodes by MAC, registry owner or sibling, or name. Both passes are idempotent and run again after device correlation.
+
 ## [0.1.12] - 2026-12-22
 
 ### 🐛 Fixed
