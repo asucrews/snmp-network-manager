@@ -1005,19 +1005,17 @@ class TestEndToEndPrune(unittest.TestCase):
         mock_store = MagicMock()
         mock_store.async_load = AsyncMock(
             return_value={
-                "graph": {
-                    "nodes": {
-                        "device:Core-Router": {
-                            "kind": "device",
-                            "attrs": {
-                                "name": "Core-Router",
-                                "mac": "02:00:00:00:00:01",
-                                "is_gateway": True,
-                            },
-                        }
+                "nodes": {
+                    "device:Core-Router": {
+                        "kind": "device",
+                        "attrs": {
+                            "name": "Core-Router",
+                            "mac": "02:00:00:00:00:01",
+                            "is_gateway": True,
+                        },
                     },
-                    "edges": [],
-                }
+                },
+                "last_snapshot": {"graph": {"nodes": {}, "edges": []}},
             }
         )
         mock_store.async_save = AsyncMock()
@@ -1072,6 +1070,29 @@ class TestEndToEndPrune(unittest.TestCase):
                         "bridge_port": "Port-2",
                         "port_name": "Port-2",
                         "via": "ha_tracker",
+                    },
+                }
+            ],
+        )
+
+        upstream_edges = [
+            e
+            for e in edges
+            if (e.get("attrs") or {}).get("via") == "ha_switch_status"
+        ]
+        self.assertEqual(
+            upstream_edges,
+            [
+                {
+                    "kind": "lldp",
+                    "src": "device:Core-Router",
+                    "dst": "device:Agg-Switch",
+                    "attrs": {
+                        "type": "ethernet",
+                        "bridge_port": "eth1",
+                        "port_name": "eth1",
+                        "local_port": "1",
+                        "via": "ha_switch_status",
                     },
                 }
             ],
