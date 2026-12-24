@@ -454,6 +454,7 @@ class SnmpNetworkManagerCard extends HTMLElement {
     }
     
     // Apply saved positions
+    const savedIds = new Set();
     if (isCustom) {
       Object.entries(savedLayout).forEach(([id, pos]) => {
         if (this._nodes[id] && pos && typeof pos === 'object') {
@@ -464,9 +465,20 @@ class SnmpNetworkManagerCard extends HTMLElement {
           if (Number.isFinite(x) && Number.isFinite(y)) {
             this._nodes[id].x = x;
             this._nodes[id].y = y;
+            delete this._nodes[id].labelSide;
+            savedIds.add(id);
           }
         }
       });
+      const ctx = layoutToRun === 'clustered' ? this._segCtx : null;
+      if (ctx && savedIds.size > 0) {
+        const inSeg = new Set();
+        const walk = (id) => { if (inSeg.has(id)) return; inSeg.add(id); (ctx.adj[id] || []).forEach(walk); };
+        ctx.roots.forEach(walk);
+        if ([...inSeg].some(id => this._nodes[id] && !savedIds.has(id))) {
+          this._placeConverterSegments(ctx.roots, ctx.adj, ctx.width, ctx.height, ctx.rawNodes, savedIds);
+        }
+      }
     }
   }
 
@@ -810,6 +822,20 @@ class SnmpNetworkManagerCard extends HTMLElement {
       }
     });
     
+    // Converter segments: a media converter whose tree parent is not a converter starts a
+    // segment. Its subtree is placed by _placeConverterSegments after the normal layout,
+    // so the path reads as one chain into free space. Empty without converters.
+    const segRoots = new Set();
+    Object.keys(newNodes).forEach(id => {
+      const p = newNodes[id].parentId;
+      if (visited.has(id) && isMediaConverter(newNodes[id]) && p && (adj[p] || []).includes(id) &&
+          !isMediaConverter(newNodes[p])) {
+        segRoots.add(id);
+      }
+    });
+    const ownChildren = (id) => (adj[id] || []).filter(c => !segRoots.has(c));
+    const hasSegChild = (id) => (adj[id] || []).some(c => segRoots.has(c));
+
     // Step 4: Track orphan/unconnected nodes
     const orphans = [];
     Object.keys(newNodes).forEach(id => {
@@ -880,7 +906,7 @@ class SnmpNetworkManagerCard extends HTMLElement {
       
       this._nodes[nodeId] = node;
       
-      const children = adj[nodeId] || [];
+      const children = ownChildren(nodeId);
       if (children.length === 0) return;
       
       // Sort children alphabetically by name/friendly name to keep layout deterministic
@@ -896,7 +922,7 @@ class SnmpNetworkManagerCard extends HTMLElement {
         const child = newNodes[cId];
         return child?.kind === 'endpoint' && !isMediaConverter(child) && (adj[cId] || []).length === 0;
       });
-      if (allChildrenEndpoints && children.length > 0) {
+      if (allChildrenEndpoints && children.length > 0 && !hasSegChild(nodeId)) {
         const numChildren = children.length;
         const clusterRadius = Math.min(65 + numChildren * 2.5, 120);
         children.forEach((childId, idx) => {
@@ -948,7 +974,7 @@ class SnmpNetworkManagerCard extends HTMLElement {
         const node = { ...newNodes[rootId], id: rootId, x: rx, y: ry };
         this._nodes[rootId] = node;
         
-        const children = adj[rootId] || [];
+        const children = ownChildren(rootId);
         if (children.length > 0) {
           const childWeights = children.map(cId => getDescendantCount(cId));
           const totalChildWeight = childWeights.reduce((sum, w) => sum + w, 0);
@@ -994,6 +1020,469 @@ class SnmpNetworkManagerCard extends HTMLElement {
         this._nodes[id] = node;
       });
     }
+
+    // Kept for a custom layout: segment nodes without a saved position are placed again
+    // around the saved ones (see _calculateLayout).
+    this._segCtx = segRoots.size > 0 ? { roots: [...segRoots], adj, rawNodes: newNodes, width, height } : null;
+    if (segRoots.size > 0) {
+      this._placeConverterSegments([...segRoots], adj, width, height, newNodes);
+    }
+  }
+
+  // Label lines for a node: a media converter with an HA area shows the area (what a
+  // visitor knows) over "media converter"; everything else shows its name as before.
+  _nodeLabelLines(node, displayName, suffix = '') {
+    // A node cut off on a media converter path says so in words, not only in colour.
+    const cut = this._isPathCut(node);
+    if (isMediaConverter(node)) {
+      const dev = this._hass?.devices?.[node.attrs?.device_id];
+      const area = dev?.area_id ? this._hass?.areas?.[dev.area_id]?.name : null;
+      if (area) return cut ? [area, 'offline'] : (this._narrowMap ? [area] : [area, 'media converter']);
+      if (cut) return [displayName, 'offline'];
+    }
+    const lines = this._nodeNameLines(node, `${displayName}${suffix}`);
+    // On a phone a cut switch has no room for a third line: its adapter says "offline" and the
+    // switch keeps the dashed ring, hover and info panel.
+    return cut && !this._narrowMap ? [...lines, 'offline'] : lines;
+  }
+
+  // A node's label; only a converter's second line or a trailing "offline" is the small grey line.
+  _nodeLabelSvg(node, displayName, suffix, r) {
+    const lines = this._nodeLabelLines(node, displayName, suffix);
+    const sub = lines.length > 1 && (isMediaConverter(node) || lines[lines.length - 1] === 'offline');
+    return this._labelSvg(lines, r, node.labelSide, sub);
+  }
+
+  // Down media converters, and down nodes with a path_note (cut by a converter path). Only the
+  // media converter view sets these, so with the option off nothing here applies.
+  _isPathCut(node) {
+    return node?.attrs?.state === 'down' && (isMediaConverter(node) || !!node.attrs?.path_note);
+  }
+
+  _nodeNameLines(node, text) {
+    // On a narrow map, a path switch label wraps at the space nearest its middle.
+    if (node.wrapLabel && text.length > 14 && text.includes(' ')) {
+      let cut = -1;
+      for (let i = 0; i < text.length; i++) {
+        if (text[i] === ' ' && (cut < 0 || Math.abs(i - text.length / 2) < Math.abs(cut - text.length / 2))) cut = i;
+      }
+      return [text.slice(0, cut), text.slice(cut + 1)];
+    }
+    return [text];
+  }
+
+  // Approximate label box (content px) for a side; matches _labelSvg.
+  _textWidth(text, sub) {
+    const key = (sub ? 's|' : 'm|') + text;
+    if (!this._textWidths) this._textWidths = new Map();
+    if (this._textWidths.has(key)) return this._textWidths.get(key);
+    const w = this._measureText(text, sub);
+    this._textWidths.set(key, w);
+    return w;
+  }
+
+  _measureText(text, sub) {
+    if (this._measureCtx === undefined) {
+      try { this._measureCtx = document.createElement('canvas').getContext('2d') || null; } catch (e) { this._measureCtx = null; }
+    }
+    const ctx = this._measureCtx;
+    if (ctx && typeof ctx.measureText === 'function') {
+      ctx.font = sub ? '400 9px sans-serif' : '500 11px sans-serif';
+      return ctx.measureText(text).width;
+    }
+    return text.length * (sub ? 5.2 : 6.6);
+  }
+
+  _labelBox(x, y, r, lines, side, sub = false) {
+    const w = Math.max(...lines.map((t, i) => this._textWidth(t, sub && i > 0 && i === lines.length - 1))) + 2;
+    const h = 13 * lines.length;
+    if (side === 'left') return { x0: x - r - 5 - w, x1: x - r - 5, y0: y - h / 2, y1: y + h / 2 };
+    if (side === 'below') return { x0: x - w / 2, x1: x + w / 2, y0: y + r + 2, y1: y + r + 2 + h };
+    if (side === 'above') return { x0: x - w / 2, x1: x + w / 2, y0: y - r - 2 - h, y1: y - r - 2 };
+    const d = r * 0.75 + 2;
+    if (side === 'ne') return { x0: x + d, x1: x + d + w, y0: y - d - h, y1: y - d };
+    if (side === 'nw') return { x0: x - d - w, x1: x - d, y0: y - d - h, y1: y - d };
+    if (side === 'se') return { x0: x + d, x1: x + d + w, y0: y + d, y1: y + d + h };
+    if (side === 'sw') return { x0: x - d - w, x1: x - d, y0: y + d, y1: y + d + h };
+    return { x0: x + r + 5, x1: x + r + 5 + w, y0: y - h / 2, y1: y + h / 2 };
+  }
+
+  _labelSvg(lines, r, side, sub = false) {
+    const esc = escapeHtml;
+    if (lines.length === 1 && (!side || side === 'right')) {
+      return `<text dx="${r + 5}" dy="4">${esc(lines[0])}</text>`;
+    }
+    const h = 13 * lines.length;
+    let x = r + 5, anchor = 'start', y0 = -h / 2 + 10;
+    if (side === 'left') { x = -(r + 5); anchor = 'end'; }
+    if (side === 'below') { x = 0; anchor = 'middle'; y0 = r + 12; }
+    if (side === 'above') { x = 0; anchor = 'middle'; y0 = -r - 2 - h + 10; }
+    const d = r * 0.75 + 2;
+    if (side === 'ne' || side === 'se') { x = d; anchor = 'start'; }
+    if (side === 'nw' || side === 'sw') { x = -d; anchor = 'end'; }
+    if (side === 'ne' || side === 'nw') y0 = -d - h + 10;
+    if (side === 'se' || side === 'sw') y0 = d + 10;
+    return `<text text-anchor="${anchor}">${lines.map((t, i) =>
+      `<tspan x="${x}" y="${y0 + i * 13}"${sub && i > 0 && i === lines.length - 1 ? ' class="label-sub"' : ''}>${esc(t)}</tspan>`).join('')}</text>`;
+  }
+
+  // Place each converter segment (a converter subtree hanging from a non-converter node S) as
+  // one chain with a fork: S -> near converter -> far converters -> their switches -> their
+  // clients, each hop farther from S. S's own leaf clients go on an arc around S, clear of the
+  // chain; if S has nothing else below it, S may step outward a little. Candidates (direction,
+  // hop length, fork width, S step, arcs) are scored against what is already placed (spacing,
+  // lines through nodes, crossings, label room, map edges) in three stages; the best is kept,
+  // with a label side per moved node. Only S, its leaf clients and the segment's nodes move,
+  // and nodes in `fixed` (saved positions of a custom layout) keep their place.
+  _placeConverterSegments(segRoots, adj, width, height, rawNodes, fixed = null) {
+    const t0 = (typeof performance !== 'undefined') ? performance.now() : 0;
+    const nodes = this._nodes;
+    const raw = (id) => rawNodes[id] || nodes[id];
+    const rOf = (n) => (n.kind === 'device' ? 14 : (isMediaConverter(n) ? 10 : 6));
+    const nameOf = (id) => raw(id)?.attrs?.name || String(id).split(':').pop();
+    const byName = (a, b) => nameOf(a).localeCompare(nameOf(b));
+    const isLeaf = (id) => (adj[id] || []).length === 0 && raw(id)?.kind === 'endpoint' && !isMediaConverter(raw(id));
+    const epCount = Object.values(nodes).filter(n => n.kind === 'endpoint' && !isMediaConverter(n)).length;
+    const epMode = this._config.show_endpoint_labels || 'auto';
+    const epLabels = epMode === 'always' || (epMode === 'auto' && epCount <= 40);
+    const hasLabel = (n) => n.kind === 'device' || isMediaConverter(n) || epLabels;
+    const narrow = width < 600;
+    this._narrowMap = width < 420;  // phone: converter labels drop the "media converter" line
+    const SIDES = ['right', 'left', 'below', 'above', 'ne', 'se', 'nw', 'sw'];
+    // Label room is reserved for every path state, so the placement never depends on which
+    // nodes are up or down: each side's box is the union of every label the node can show
+    // (with or without a client count, reserved as " (00)"; a converter's "media converter" or
+    // "offline" line; a path switch's "offline" line). S (above the path, never cut) and
+    // clients reserve only their name.
+    const relBoxes = (id, n, isS) => {
+      const name = nameOf(id);
+      const variants = [];
+      if (isMediaConverter(n)) {
+        const dev = this._hass?.devices?.[n.attrs?.device_id];
+        const top = (dev?.area_id ? this._hass?.areas?.[dev.area_id]?.name : null) || name;
+        variants.push([top, 'media converter'], [top, 'offline'], [top]);
+      } else if (n.kind === 'device') {
+        [name, `${name} (00)`].forEach(t => {
+          const nl = this._nodeNameLines(n, t);
+          variants.push(isS || this._narrowMap ? nl : [...nl, 'offline']);
+        });
+      } else {
+        variants.push([name]);
+      }
+      const subOf = (v) => v.length > 1 && (isMediaConverter(n) || v[v.length - 1] === 'offline');
+      return SIDES.map(side => variants.map(v => this._labelBox(0, 0, rOf(n), v, side, subOf(v)))
+        .reduce((a, b) => ({ x0: Math.min(a.x0, b.x0), x1: Math.max(a.x1, b.x1),
+          y0: Math.min(a.y0, b.y0), y1: Math.max(a.y1, b.y1) })));
+    };
+    const ov = (ax0, ax1, ay0, ay1, bx0, bx1, by0, by1) =>
+      Math.max(0, Math.min(ax1, bx1) - Math.max(ax0, bx0)) * Math.max(0, Math.min(ay1, by1) - Math.max(ay0, by0));
+    const segD = (qx, qy, ax, ay, bx, by) => {
+      const dx = bx - ax, dy = by - ay, L = dx * dx + dy * dy || 1;
+      const t = Math.max(0, Math.min(1, ((qx - ax) * dx + (qy - ay) * dy) / L));
+      const ex = qx - ax - t * dx, ey = qy - ay - t * dy;
+      return Math.sqrt(ex * ex + ey * ey);
+    };
+    const crosses = (ax, ay, bx, by, cx, cy, dx, dy) => {
+      const o = (px, py, qx, qy, rx, ry) => (qx - px) * (ry - py) - (qy - py) * (rx - px);
+      return o(cx, cy, dx, dy, ax, ay) * o(cx, cy, dx, dy, bx, by) < 0 &&
+        o(ax, ay, bx, by, cx, cy) * o(ax, ay, bx, by, dx, dy) < 0;
+    };
+    const lineInBox = (ax, ay, cx, cy, b, from) => {
+      for (let t = from; t < 0.95; t += 0.05) {
+        const x = ax + (cx - ax) * t, y = ay + (cy - ay) * t;
+        if (x > b.x0 && x < b.x1 && y > b.y0 && y < b.y1) return true;
+      }
+      return false;
+    };
+    const base = Math.max(46, Math.min(84, Math.min(width, height) * 0.16));
+
+    segRoots.forEach(a0 => {
+      const sId = raw(a0)?.parentId;
+      const S = nodes[sId];
+      if (!S || !Number.isFinite(S.x)) return;
+      const chain = [];
+      const stack = [a0];
+      while (stack.length) { const id = stack.pop(); chain.push(id); (adj[id] || []).forEach(c => stack.push(c)); }
+      const sLeaves = (adj[sId] || []).filter(c => !segRoots.includes(c) && isLeaf(c)).sort(byName);
+      const sOther = (adj[sId] || []).filter(c => !segRoots.includes(c) && !isLeaf(c));
+      const isFixed = (id) => !!(fixed && fixed.has(id));
+      const sMovable = sOther.length === 0 && !isFixed(sId) && !S.isOrphan;
+      const group = new Set([sId, ...chain, ...sLeaves]);
+      if (narrow) {
+        [sId, ...chain].forEach(id => {
+          if (raw(id)?.kind === 'device') (nodes[id] || (nodes[id] = { ...raw(id), id })).wrapLabel = true;
+        });
+      }
+      const ids = [sId, ...chain, ...sLeaves];
+      const idx = Object.fromEntries(ids.map((id, i) => [id, i]));
+      const R = ids.map(id => rOf(raw(id)));
+      const leaf = ids.map(id => id !== sId && isLeaf(id));
+      const lab = ids.map(id => hasLabel(raw(id)));
+      const rel = ids.map(id => (hasLabel(raw(id)) ? relBoxes(id, { ...raw(id), id, wrapLabel: nodes[id]?.wrapLabel }, id === sId) : null));
+
+      const obs = Object.values(nodes).filter(n => !group.has(n.id) && Number.isFinite(n.x));
+      let cx = 0, cy = 0;
+      obs.forEach(n => { cx += n.x; cy += n.y; });
+      cx /= (obs.length || 1); cy /= (obs.length || 1);
+      const outward = Math.hypot(S.x - cx, S.y - cy) > 1 ? Math.atan2(S.y - cy, S.x - cx) : 0;
+      const reach = base * 5.5 + 60;
+      const near = obs.filter(n => Math.hypot(n.x - S.x, n.y - S.y) < reach + 200);
+      const NX = near.map(n => n.x), NY = near.map(n => n.y), NR = near.map(rOf);
+      const nearBoxes = near.filter(hasLabel).map(n => {
+        const k = SIDES.indexOf(n.labelSide || 'right');
+        const b = relBoxes(n.id, n)[k < 0 ? 0 : k];
+        return { x0: n.x + b.x0, x1: n.x + b.x1, y0: n.y + b.y0, y1: n.y + b.y1 };
+      });
+      const nearSet = new Set(near.map(n => n.id));
+      const obsEdges = [];
+      const extEdges = [];
+      (this._edges || []).forEach(e => {
+        const inS = group.has(e.src), inD = group.has(e.dst);
+        const a = nodes[e.src], b = nodes[e.dst];
+        if (!a || !b) return;
+        if (!inS && !inD) { if (nearSet.has(e.src) || nearSet.has(e.dst)) obsEdges.push([a.x, a.y, b.x, b.y]); }
+        else if (inS !== inD) extEdges.push([idx[inS ? e.src : e.dst], inS ? b : a]);
+      });
+
+      const TWO_PI = 2 * Math.PI;
+      const NB = 72;
+      const build = (theta, U, sSide, fork, shift, rot) => {
+        const X = new Array(ids.length), Y = new Array(ids.length), PID = new Array(ids.length).fill(-1);
+        const sx = S.x + shift.d * Math.cos(outward + shift.a), sy = S.y + shift.d * Math.sin(outward + shift.a);
+        X[0] = sx; Y[0] = sy;
+        if (sSide !== null && sLeaves.length) {
+          // S's leaves go in the largest free gap around S: clear of the chain, S's uplink,
+          // S's label (on side sSide) and nearby nodes.
+          const Rs = Math.max(34, U * 0.6);
+          const blocked = new Uint8Array(NB);
+          const block = (a, half) => {
+            for (let b = 0; b < NB; b++) {
+              const d = Math.abs((((b * TWO_PI / NB - a) % TWO_PI) + 3 * Math.PI) % TWO_PI - Math.PI);
+              if (d <= half) blocked[b] = 1;
+            }
+          };
+          block(theta, 0.45);
+          extEdges.forEach(([k, ext]) => { if (k === 0) block(Math.atan2(ext.y - sy, ext.x - sx), 0.35); });
+          const lb = rel[0] ? rel[0][sSide] : null;
+          for (let b = 0; b < NB; b++) {
+            const lx = Rs * Math.cos(b * TWO_PI / NB), ly = Rs * Math.sin(b * TWO_PI / NB);
+            if (lb && ov(lb.x0 - 2, lb.x1 + 2, lb.y0 - 2, lb.y1 + 2, lx - 7, lx + 7, ly - 7, ly + 7) > 0) blocked[b] = 1;
+            for (let q = 0; q < NX.length && !blocked[b]; q++) {
+              if (Math.hypot(sx + lx - NX[q], sy + ly - NY[q]) < 6 + NR[q] + 4) blocked[b] = 1;
+            }
+          }
+          let bestStart = 0, bestLen = 0;
+          for (let s0 = 0; s0 < NB; s0++) {
+            if (blocked[s0] || !blocked[(s0 + NB - 1) % NB]) continue;
+            let len = 0;
+            while (len < NB && !blocked[(s0 + len) % NB]) len++;
+            if (len > bestLen) { bestLen = len; bestStart = s0; }
+          }
+          if (!blocked.some(v => v)) { bestLen = NB; bestStart = 0; }
+          const gap = bestLen * TWO_PI / NB;
+          const phi = (bestStart + (bestLen - 1) / 2) * TWO_PI / NB;
+          const n = sLeaves.length;
+          // One row if it fits the gap; otherwise two staggered rows (half the angle).
+          const twoRows = n > 3 && (n - 1) * 0.3 + 0.1 > gap;
+          const st = n > 1 ? (twoRows ? Math.max(0.2, Math.min(0.3, (gap - 0.1) / (n - 1)))
+            : Math.max(0.3, Math.min(0.5, (gap - 0.1) / (n - 1)))) : 0;
+          const rs = n > 1 ? Math.max(Rs, (twoRows ? 15 / (2 * st) : 15 / st)) : Rs;
+          sLeaves.forEach((c, i) => {
+            const a = phi + (i - (n - 1) / 2) * st, k = idx[c], rr = rs + (twoRows && i % 2 ? 16 : 0);
+            X[k] = sx + rr * Math.cos(a); Y[k] = sy + rr * Math.sin(a); PID[k] = 0;
+          });
+        }
+        const Rc = Math.max(30, U * 0.55);
+        const place = (id, x, y, ang, pk, side) => {
+          const k = idx[id];
+          X[k] = x; Y[k] = y; PID[k] = pk;
+          const kids = (adj[id] || []).slice().sort(byName);
+          const inner = kids.filter(c => !isLeaf(c));
+          const leaves = kids.filter(isLeaf);
+          const step = id === a0 ? fork : 0.6;
+          inner.forEach((c, i) => {
+            const off = i - (inner.length - 1) / 2, a = ang + off * step;
+            place(c, x + U * Math.cos(a), y + U * Math.sin(a), a, k, id === a0 ? Math.sign(off) : side);
+          });
+          const ls = leaves.length > 1 ? Math.min(0.6, 3.4 / (leaves.length - 1)) : 0;
+          leaves.forEach((c, i) => {
+            const a = ang + side * rot + (i - (leaves.length - 1) / 2) * ls, j = idx[c];
+            X[j] = x + Rc * Math.cos(a); Y[j] = y + Rc * Math.sin(a); PID[j] = k;
+          });
+        };
+        place(a0, sx + U * Math.cos(theta), sy + U * Math.sin(theta), theta, 0, 0);
+        ids.forEach((id, k) => { if (isFixed(id) && nodes[id] && X[k] !== undefined) { X[k] = nodes[id].x; Y[k] = nodes[id].y; } });
+        return { X, Y, PID };
+      };
+
+      // stage: 1 = chain only (no S leaves), 2 = + label room check, 3 = + label sides
+      const score = (C, theta, U, shift, stage, sSide = null) => {
+        const { X, Y, PID } = C;
+        const br = {};
+        const add = (k, v) => { if (v) br[k] = (br[k] || 0) + v; };
+        add('pref', 20 * (1 - Math.cos(theta - outward)) + (base - U) * 0.6 + shift.d * 0.8);
+        const live = [];
+        for (let k = 0; k < ids.length; k++) if (X[k] !== undefined) live.push(k);
+        const m = 22;
+        live.forEach((k, i) => {
+          const x = X[k], y = Y[k], r = R[k];
+          add('bounds', 60 * (Math.max(0, m - x) + Math.max(0, x - (width - m)) + Math.max(0, m - y) + Math.max(0, y - (height - m))));
+          for (let q = 0; q < NX.length; q++) {
+            const dx = x - NX[q], dy = y - NY[q];
+            const c = Math.sqrt(dx * dx + dy * dy) - r - NR[q];
+            if (c < 14) add('clear', (14 - c) * (14 - c) * 3 + (c < 4 && !leaf[k] ? 400 : 0) + (c < 6 ? 1500 : 0));
+          }
+          for (let j = i + 1; j < live.length; j++) {
+            const o = live[j], d = Math.hypot(x - X[o], y - Y[o]);
+            const nl = (leaf[k] ? 1 : 0) + (leaf[o] ? 1 : 0);
+            const want = nl === 2 ? 16 : (nl === 1 ? 30 : 44);
+            if (d < want) add('spacing', (want - d) * (want - d) * 3 + (d - R[k] - R[o] < 6 ? 1500 : 0));
+          }
+          nearBoxes.forEach(b => { if (ov(b.x0, b.x1, b.y0, b.y1, x - r - 2, x + r + 2, y - r - 2, y + r + 2) > 0) add('obsLabelOnNode', 400); });
+          const pk = PID[k];
+          if (pk < 0) return;
+          const px = X[pk], py = Y[pk];
+          for (let q = 0; q < NX.length; q++) if (segD(NX[q], NY[q], px, py, x, y) < NR[q] + 4) add('lineThruObs', 600);
+          obsEdges.forEach(e => { if (crosses(px, py, x, y, e[0], e[1], e[2], e[3])) add('crossObs', leaf[k] ? 8 : 40); });
+          live.forEach(o => {
+            if (o === k || o === pk) return;
+            if (segD(X[o], Y[o], px, py, x, y) < R[o] + 3) add('lineThruGroup', 600);
+            const po = PID[o];
+            if (po >= 0 && o > k && po !== pk && po !== k && pk !== o &&
+                crosses(px, py, x, y, X[po], Y[po], X[o], Y[o])) add('crossGroup', 300);
+          });
+        });
+        extEdges.forEach(([k, ext]) => {
+          live.forEach(o => { if (o !== k && segD(X[o], Y[o], X[k], Y[k], ext.x, ext.y) < R[o] + 3) add('extThru', 250); });
+        });
+        const sides = {};
+        if (stage === 2) {
+          // Every labelled node needs one side clear of icons and inside the map.
+          live.forEach(k => {
+            if (!lab[k]) return;
+            const opts = (k === 0 && sSide !== null) ? [rel[k][sSide]] : rel[k];
+            const free = opts.some(b => {
+              const x0 = X[k] + b.x0, x1 = X[k] + b.x1, y0 = Y[k] + b.y0, y1 = Y[k] + b.y1;
+              if (x0 < 4 || x1 > width - 4 || y0 < 4 || y1 > height - 4) return false;
+              for (const o of live) if (o !== k && ov(x0, x1, y0, y1, X[o] - R[o] - 1, X[o] + R[o] + 1, Y[o] - R[o] - 1, Y[o] + R[o] + 1) > 0) return false;
+              for (let q = 0; q < NX.length; q++) if (ov(x0, x1, y0, y1, NX[q] - NR[q] - 1, NX[q] + NR[q] + 1, NY[q] - NR[q] - 1, NY[q] + NR[q] + 1) > 0) return false;
+              return true;
+            });
+            if (!free) add('noFreeSide', 300);
+          });
+        }
+        if (stage === 3) {
+          const boxes = [...nearBoxes];
+          const lines = [];
+          live.forEach(k => { if (PID[k] >= 0) lines.push([PID[k], k, null]); });
+          extEdges.forEach(([k, ext]) => lines.push([k, -1, ext]));
+          live.forEach(k => {
+            if (!lab[k]) return;
+            let best = null;
+            rel[k].forEach((rb, si) => {
+              const b = { x0: X[k] + rb.x0, x1: X[k] + rb.x1, y0: Y[k] + rb.y0, y1: Y[k] + rb.y1 };
+              // S prefers the side its leaf arc was built around, but may take another.
+              let s = (k === 0 && sSide !== null) ? (si === sSide ? 0 : 20) : si * 2;
+              boxes.forEach(o => { const a = ov(b.x0 - 2, b.x1 + 2, b.y0 - 1, b.y1 + 1, o.x0, o.x1, o.y0, o.y1); if (a > 0) s += 400 + a * 3; });
+              for (let q = 0; q < NX.length; q++) {
+                const a = ov(b.x0, b.x1, b.y0, b.y1, NX[q] - NR[q] - 1, NX[q] + NR[q] + 1, NY[q] - NR[q] - 1, NY[q] + NR[q] + 1);
+                if (a > 0) s += 400 + a * 3;
+              }
+              live.forEach(o => {
+                if (o === k) return;
+                const a = ov(b.x0, b.x1, b.y0, b.y1, X[o] - R[o] - 1, X[o] + R[o] + 1, Y[o] - R[o] - 1, Y[o] + R[o] + 1);
+                if (a > 0) s += 400 + a * 3;
+              });
+              lines.forEach(([u, v, ext]) => {
+                const ux = X[u], uy = Y[u], vx = ext ? ext.x : X[v], vy = ext ? ext.y : Y[v];
+                // A label may touch its own lines only right next to its node.
+                if (u === k) { if (lineInBox(ux, uy, vx, vy, b, 0.25)) s += 300; } else if (v === k) { if (lineInBox(vx, vy, ux, uy, b, 0.25)) s += 300; } else if (lineInBox(ux, uy, vx, vy, b, 0.1)) s += 300;
+              });
+              s += 40 * (Math.max(0, 4 - b.x0) + Math.max(0, b.x1 - (width - 4)) + Math.max(0, 4 - b.y0) + Math.max(0, b.y1 - (height - 4)));
+              if (!best || s < best.s) best = { s, side: SIDES[si], b };
+            });
+            sides[ids[k]] = best.side;
+            boxes.push(best.b);
+            add('labels', best.s);
+            if (best.s >= 150) add('label:' + nameOf(ids[k]), best.s);
+          });
+        }
+        const pen = Object.entries(br).filter(([key]) => !key.startsWith('label:')).reduce((x, [, v]) => x + v, 0);
+        return { pen, sides, br };
+      };
+
+      // Stage 1: the chain alone, best per direction. Stage 2: S's leaf arc and the room
+      // switches' client arcs, with a label-room check. Stage 3: label sides for the best 30.
+      // The chosen parameters and label sides are kept per path (S, converters, their switches),
+      // size and label mode; never per state or per client. A later layout reuses them while the
+      // chain alone (stage 1: spacing, clearance, lines, crossings, map edges; no labels) scores
+      // within 1000 of its score when chosen. A node landing on the path costs 1500+, so that
+      // searches again; jitter, client churn, counts, asleep/away and outages never do.
+      const pathIds = ids.filter((id, k) => k === 0 || !leaf[k]);
+      const cacheKey = [a0, Math.round(width), Math.round(height), epLabels ? 1 : 0, pathIds.join(','),
+        fixed ? `F${fixed.size}:${Math.round(S.x)},${Math.round(S.y)}` : ''].join('|');
+      if (!this._segCache) this._segCache = new Map();
+      const hit = this._segCache.get(cacheKey);
+      let best = null;
+      const chainPen = (c) => score(build(c.theta, c.U, null, c.fork, c.shift, 0), c.theta, c.U, c.shift, 1).pen;
+      if (hit && chainPen(hit) <= hit.chainPen + 1000) {
+        best = { ...hit, C: build(hit.theta, hit.U, hit.sSide, hit.fork, hit.shift, hit.rot), br: {}, cached: true };
+      }
+      if (!best) {
+      const shifts = [{ d: 0, a: 0 }];
+      if (sMovable) {
+        const dirs = narrow ? [0, Math.PI / 4, -Math.PI / 4, Math.PI / 2, -Math.PI / 2] : [0];
+        const dists = narrow ? [0.5, 1, 1.5, 2] : [0.5, 1];
+        dirs.forEach(a => dists.forEach(f => shifts.push({ d: base * f, a })));
+      }
+      const NDIR = 24;
+      const bestPerDir = new Array(NDIR).fill(null);
+      const stage1 = [];
+      for (const shift of shifts) {
+        for (const f of (narrow ? [1.15, 1, 0.85] : [1, 0.85, 0.72])) {
+          const U = base * f;
+          for (let k = 0; k < NDIR; k++) {
+            const theta = outward + (k % 2 ? 1 : -1) * Math.ceil(k / 2) * (2 * Math.PI / NDIR);
+            for (const fork of (narrow ? [0.9, 1.3, 1.7] : [0.9, 1.3])) {
+              const r = score(build(theta, U, null, fork, shift, 0), theta, U, shift, 1);
+              const c = { pen: r.pen, theta, U, fork, shift };
+              stage1.push(c);
+              if (!bestPerDir[k] || r.pen < bestPerDir[k].pen) bestPerDir[k] = c;
+            }
+          }
+        }
+      }
+      let cands = [];
+      const seeds = [...bestPerDir.filter(Boolean), ...stage1.sort((x, y) => x.pen - y.pen).slice(0, 24)];
+      seeds.forEach(c => {
+        const sideOpts = sLeaves.length && rel[0] ? [0, 1, 2, 3, 4, 5, 6, 7] : [null];
+        sideOpts.forEach(sSide => [0, 0.7, -0.7].forEach(rot => {
+          const r = score(build(c.theta, c.U, sSide, c.fork, c.shift, rot), c.theta, c.U, c.shift, 2, sSide);
+          cands.push({ ...c, sSide, rot, pen: r.pen });
+        }));
+      });
+      cands = cands.sort((x, y) => x.pen - y.pen).slice(0, narrow ? 160 : 30);
+      cands.forEach(c => {
+        const C = build(c.theta, c.U, c.sSide, c.fork, c.shift, c.rot);
+        const r = score(C, c.theta, c.U, c.shift, 3, c.sSide);
+        if (!best || r.pen < best.pen - 1e-9) best = { ...c, ...r, C };
+      });
+      if (this._segCache.size >= 16) this._segCache.delete(this._segCache.keys().next().value);
+      this._segCache.delete(cacheKey);
+      this._segCache.set(cacheKey, { theta: best.theta, U: best.U, fork: best.fork, shift: best.shift,
+        sSide: best.sSide, rot: best.rot, pen: best.pen, sides: best.sides, chainPen: chainPen(best) });
+      }
+      ids.forEach((id, k) => {
+        if (best.C.X[k] === undefined || (k > 0 && isFixed(id))) return;
+        const n = nodes[id] || { ...raw(id), id };
+        n.x = best.C.X[k]; n.y = best.C.Y[k];
+        if (best.sides[id]) n.labelSide = best.sides[id];
+        nodes[id] = n;
+      });
+      this._segDebug = { pen: Math.round(best.pen), shift: best.shift, cached: !!best.cached,
+        ms: Math.round(((typeof performance !== 'undefined') ? performance.now() : 0) - t0),
+        br: Object.fromEntries(Object.entries(best.br).filter(([, v]) => v > 1).map(([key, v]) => [key, Math.round(v)])) };
+    });
   }
 
   _calculateRandomLayout(newNodes, width, height) {
@@ -1007,6 +1496,7 @@ class SnmpNetworkManagerCard extends HTMLElement {
     this._simulationId = (this._simulationId || 0) + 1;
     const currentSimId = this._simulationId;
     this._simulationRunning = true;
+    Object.values(this._nodes).forEach(n => { delete n.labelSide; });
     const center_x = width / 2;
     const center_y = height / 2;
     const k = Math.sqrt((width * height) / (Object.keys(this._nodes).length || 1)) * 1.5;
@@ -1321,7 +1811,10 @@ class SnmpNetworkManagerCard extends HTMLElement {
             opacity: 0.8;
           }
           
+          .node.media_converter circle { stroke: #2dd4bf; }
           .node.down circle { stroke: var(--down-color) !important; opacity: 0.6; }
+          .node.path-cut circle { stroke-dasharray: 4,3; opacity: 0.9; }
+          .node.endpoint.path-cut circle { fill: transparent !important; stroke: var(--down-color) !important; stroke-width: 2px; stroke-dasharray: none; filter: none !important; }
           .node.down text { fill: var(--down-color); }
           
           .node.asleep circle { stroke: var(--asleep-color) !important; opacity: 0.8; }
@@ -1341,6 +1834,7 @@ class SnmpNetworkManagerCard extends HTMLElement {
           .edge.path-down { stroke: var(--error-color, #ff5252) !important; stroke-dasharray: 4,2 !important; animation: none !important; stroke-opacity: 0.85 !important; }
           
           @keyframes flow { to { stroke-dashoffset: -12; } }
+          text .label-sub { font-size: 9px; fill: var(--secondary-text-color); font-weight: 400; }
           
           text {
             font-size: 11px; pointer-events: none;
@@ -2244,6 +2738,10 @@ class SnmpNetworkManagerCard extends HTMLElement {
             <td class="label-col">Device Type</td>
             <td>${escapeHtml(kind)}</td>
           </tr>
+          ${node.attrs?.path_note ? `<tr>
+            <td class="label-col">Path</td>
+            <td>${escapeHtml(node.attrs.path_note)}</td>
+          </tr>` : ''}
           <tr>
             <td class="label-col">Connection Port</td>
             <td>${escapeHtml(parentName)} - ${escapeHtml(portName)}</td>
@@ -3064,6 +3562,8 @@ class SnmpNetworkManagerCard extends HTMLElement {
               icon = 'mdi:shield-key';
             } else if (parentNode.attrs?.is_ap) {
               icon = 'mdi:access-point';
+            } else if (isMediaConverter(parentNode)) {
+              icon = 'mdi:transit-connection-variant';
             } else if (parentNode.attrs?.integration === 'snmp_switch_manager') {
               icon = 'mdi:router-network';
             }
@@ -3261,9 +3761,11 @@ class SnmpNetworkManagerCard extends HTMLElement {
       }
       
       const pathNote = node.attrs?.path_note;
+      const cutOff = this._isPathCut(node);
+      const noteText = pathNote ? ` \u00b7 ${pathNote}` : '';
       const hoverText = isMC
-        ? `${displayName}${ip} \u00b7 Media converter${pathNote ? ` \u00b7 ${pathNote}` : ''}`
-        : `${displayName}${ip}${stateSuffix}`;
+        ? `${displayName}${ip} \u00b7 Media converter${isDown && !String(pathNote || '').startsWith('offline') ? ' \u00b7 offline' : ''}${noteText}`
+        : `${displayName}${ip}${stateSuffix}${noteText}`;
       
       let icon = 'mdi:desktop-tower'; let specificKind = node.kind;
       let clientCountStr = '';
@@ -3303,7 +3805,7 @@ class SnmpNetworkManagerCard extends HTMLElement {
         } else if (showEndpointLabels === 'never') {
           showText = false;
         } else {
-          const endpointNodesCount = Object.values(this._nodes).filter(n => n.kind === 'endpoint').length;
+          const endpointNodesCount = Object.values(this._nodes).filter(n => n.kind === 'endpoint' && !isMediaConverter(n)).length;
           showText = endpointNodesCount <= 40;
         }
       }
@@ -3313,7 +3815,7 @@ class SnmpNetworkManagerCard extends HTMLElement {
       const nodeKey = `node-${id.replace(/:/g, '_')}`;
       if (node.kind === 'device' || isMC) {
         return `
-          <g class="node ${specificKind} ${stateClass} ${unlinkedClass}" id="${escapeHtml(nodeKey)}" transform="translate(${node.x},${node.y})" data-id="${escapeHtml(id)}">
+          <g class="node ${specificKind} ${stateClass} ${unlinkedClass}${cutOff ? ' path-cut' : ''}" id="${escapeHtml(nodeKey)}" transform="translate(${node.x},${node.y})" data-id="${escapeHtml(id)}">
             <title>${escapeHtml(hoverText)}${escapeHtml(clientCountStr)}</title>
             <circle r="${radius}"></circle>
             <foreignObject x="-${radius * 0.8}" y="-${radius * 0.8}" width="${radius * 1.6}" height="${radius * 1.6}">
@@ -3322,15 +3824,15 @@ class SnmpNetworkManagerCard extends HTMLElement {
                 `<ha-icon icon="${escapeHtml(icon)}" style="--mdc-icon-size: ${radius * 1.6}px; display: flex; align-items: center; justify-content: center;"></ha-icon>`
               }
             </foreignObject>
-            ${showText ? `<text dx="${radius + 5}" dy="4">${escapeHtml(displayName)}${escapeHtml(clientCountStr)}</text>` : ''}
+            ${showText ? this._nodeLabelSvg(node, displayName, clientCountStr, radius) : ''}
           </g>
         `;
       } else {
         return `
-          <g class="node endpoint ${stateClass} ${unlinkedClass}" id="${escapeHtml(nodeKey)}" transform="translate(${node.x},${node.y})" data-id="${escapeHtml(id)}">
+          <g class="node endpoint ${stateClass} ${unlinkedClass}${cutOff ? ' path-cut' : ''}" id="${escapeHtml(nodeKey)}" transform="translate(${node.x},${node.y})" data-id="${escapeHtml(id)}">
             <title>${escapeHtml(hoverText)}</title>
             <circle r="${radius}"></circle>
-            ${showText ? `<text dx="${radius + 5}" dy="4">${escapeHtml(displayName)}</text>` : ''}
+            ${showText ? this._labelSvg([displayName], radius, node.labelSide) : ''}
           </g>
         `;
       }
