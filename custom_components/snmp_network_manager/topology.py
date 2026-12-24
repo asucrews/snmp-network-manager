@@ -1030,13 +1030,17 @@ def find_uplink_parent_node(
     dev_reg: dr.DeviceRegistry | None,
     parent_mac: str,
     ap_nid: str | None = None,
+    switch_macs: dict[str, str] | None = None,
 ) -> str | None:
     """Find the topology node ID matching an uplink MAC.
 
-    Matches node ``attrs.mac`` first, then falls back to looking up the MAC
+    Matches node ``attrs.mac`` first, then the polled switch MAC map
+    (``switch_macs``: normalized 12-hex MAC to node ID, built from
+    ``known_mac_to_switch_id``), then falls back to looking up the MAC
     in the HA device registry (owners first, then one-hop MAC siblings) and
     returning the best qualifying infrastructure node with a matching
-    ``device_id``.
+    ``device_id``. A ``switch_macs`` hit only counts when the node ID is in
+    ``merged_nodes`` and is not the AP itself.
     """
     clean_parent_mac = normalize_mac(parent_mac)
     if not clean_parent_mac:
@@ -1046,6 +1050,11 @@ def find_uplink_parent_node(
         pmac = normalize_mac((possible_node.get("attrs") or {}).get("mac"))
         if pmac == clean_parent_mac:
             return possible_nid
+
+    if switch_macs:
+        hit_nid = switch_macs.get(clean_parent_mac)
+        if hit_nid and hit_nid != ap_nid and hit_nid in merged_nodes:
+            return hit_nid
 
     if dev_reg is not None:
         owner_ids, sibling_ids = get_uplink_candidate_device_ids(
@@ -1603,8 +1612,15 @@ def apply_ap_uplink_overrides(
     edges: list,
     dev_reg: dr.DeviceRegistry,
     ent_reg: er.EntityRegistry,
+    switch_macs: dict[str, str] | None = None,
 ) -> list:
-    """Apply AP uplink/mesh overrides from HA ``_uplink_mac`` sensor states."""
+    """Apply AP uplink/mesh overrides from HA ``_uplink_mac`` sensor states.
+
+    ``switch_macs`` (normalized 12-hex MAC to node ID) is passed through to
+    ``find_uplink_parent_node``. When the new parent is a switch, the new
+    edge reuses the port label of a live FDB edge from the AP's own MAC
+    endpoint (or the AP node) to that parent; otherwise it stays "Uplink".
+    """
     for nid, node in list(merged_nodes.items()):
         attrs = node.get("attrs") or {}
         if not attrs.get("is_ap"):
@@ -1640,9 +1656,37 @@ def apply_ap_uplink_overrides(
                 continue
 
             parent_nid = find_uplink_parent_node(
-                merged_nodes, dev_reg, parent_mac, ap_nid=nid
+                merged_nodes, dev_reg, parent_mac, ap_nid=nid,
+                switch_macs=switch_macs,
             )
             if parent_nid and parent_nid != nid:
+                # Add the new parent edge
+                is_parent_ap = (merged_nodes[parent_nid].get("attrs") or {}).get(
+                    "is_ap", False
+                )
+                bridge_port = "Mesh Uplink" if is_parent_ap else "Uplink"
+                if not is_parent_ap:
+                    ap_mac_clean = normalize_mac(attrs.get("mac"))
+                    if ap_mac_clean:
+                        for edge in edges:
+                            if edge.get("kind") != "fdb":
+                                continue
+                            if edge.get("dst") != parent_nid:
+                                continue
+                            if (edge.get("attrs") or {}).get("is_historical"):
+                                continue
+                            src = edge.get("src") or ""
+                            src_is_ap = src == nid
+                            if not src_is_ap and isinstance(src, str) and src.startswith("endpoint:"):
+                                src_is_ap = normalize_mac(src.split(":", 1)[1]) == ap_mac_clean
+                            if not src_is_ap:
+                                continue
+                            cand = (edge.get("attrs") or {}).get("bridge_port")
+                            cand_str = str(cand).strip() if cand is not None else ""
+                            if cand_str and cand_str.lower() != "unknown":
+                                bridge_port = cand_str
+                                break
+
                 # Remove existing uplink edges for this AP (as src or lldp dst)
                 edges = [
                     edge
@@ -1651,17 +1695,13 @@ def apply_ap_uplink_overrides(
                     and not (edge.get("kind") == "lldp" and edge.get("dst") == nid)
                 ]
 
-                # Add the new parent edge
-                is_parent_ap = (merged_nodes[parent_nid].get("attrs") or {}).get(
-                    "is_ap", False
-                )
                 edges.append({
                     "kind": "fdb" if is_parent_ap else "lldp",
                     "src": nid if is_parent_ap else parent_nid,
                     "dst": parent_nid if is_parent_ap else nid,
                     "attrs": {
                         "type": "mesh" if is_parent_ap else "ethernet",
-                        "bridge_port": "Mesh Uplink" if is_parent_ap else "Uplink",
+                        "bridge_port": bridge_port,
                     },
                 })
                 _LOGGER.info(
@@ -3260,9 +3300,17 @@ class TopologyEngine:
             _LOGGER.error("Error during wired host tracker mapping: %s", wired_err)
 
         # 5.5 AP Uplink/Mesh Overrides: Use _uplink_mac sensors from HA to map AP parent uplinks
+        # Switch MACs polled this poll (base + interface MACs, colon-upper
+        # keys) re-keyed to normalized 12-hex for the uplink parent lookup.
+        uplink_switch_macs = {
+            normalize_mac(mac): switch_id
+            for mac, switch_id in known_mac_to_switch_id.items()
+            if normalize_mac(mac)
+        }
         try:
             edges = apply_ap_uplink_overrides(
-                self.hass, merged_nodes, edges, dev_reg, ent_reg
+                self.hass, merged_nodes, edges, dev_reg, ent_reg,
+                switch_macs=uplink_switch_macs,
             )
         except Exception as mesh_err:
             _LOGGER.error("Error during AP mesh override: %s", mesh_err)
@@ -3463,7 +3511,8 @@ class TopologyEngine:
         # Re-run AP Uplink/Mesh Overrides after Step 7.5 device correlation
         try:
             edges = apply_ap_uplink_overrides(
-                self.hass, merged_nodes, edges, dev_reg, ent_reg
+                self.hass, merged_nodes, edges, dev_reg, ent_reg,
+                switch_macs=uplink_switch_macs,
             )
         except Exception as mesh_err:
             _LOGGER.error("Error during AP mesh override: %s", mesh_err)
