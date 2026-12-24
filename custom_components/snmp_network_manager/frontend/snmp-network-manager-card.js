@@ -8,6 +8,21 @@ function escapeHtml(str) {
     .replace(/'/g, '&#39;');
 }
 
+// A media converter is an in-line, pass-through device (such as a coax
+// adapter) with a management IP: never a switch, router, gateway or AP.
+function isMediaConverter(node) {
+  return node?.attrs?.media_converter === true;
+}
+
+// BFS visit order: infrastructure devices first, then media converters,
+// then ordinary endpoints, so a converter path reads outward from the root.
+function bfsNodeRank(node) {
+  if (!node) return 2;
+  if (node.kind === 'device') return 0;
+  if (isMediaConverter(node)) return 1;
+  return 2;
+}
+
 // Card config values are interpolated into <style>/style= templates, so validate them first.
 function safeColor(value, fallback) {
   return (typeof value === 'string' && CSS.supports('color', value)) ? value : fallback;
@@ -322,7 +337,9 @@ class SnmpNetworkManagerCard extends HTMLElement {
               integration: attrs.integration || null,
               device_slug: attrs.device_slug || null,
               state_history: attrs.state_history || [],
-              last_seen: attrs.last_seen || null
+              last_seen: attrs.last_seen || null,
+              media_converter: attrs.media_converter === true,
+              path_note: attrs.path_note || null
             }
           };
         });
@@ -488,13 +505,7 @@ class SnmpNetworkManagerCard extends HTMLElement {
     while (queue.length > 0) {
       const current = queue.shift();
       const nbs = neighbors[current] || [];
-      nbs.sort((a, b) => {
-        const typeA = newNodes[a.to]?.kind || '';
-        const typeB = newNodes[b.to]?.kind || '';
-        if (typeA === 'device' && typeB !== 'device') return -1;
-        if (typeA !== 'device' && typeB === 'device') return 1;
-        return 0;
-      });
+      nbs.sort((a, b) => bfsNodeRank(newNodes[a.to]) - bfsNodeRank(newNodes[b.to]));
       
       nbs.forEach(nb => {
         if (!visited.has(nb.to)) {
@@ -516,13 +527,7 @@ class SnmpNetworkManagerCard extends HTMLElement {
         while (subQueue.length > 0) {
           const current = subQueue.shift();
           const nbs = neighbors[current] || [];
-          nbs.sort((a, b) => {
-            const typeA = newNodes[a.to]?.kind || '';
-            const typeB = newNodes[b.to]?.kind || '';
-            if (typeA === 'device' && typeB !== 'device') return -1;
-            if (typeA !== 'device' && typeB === 'device') return 1;
-            return 0;
-          });
+          nbs.sort((a, b) => bfsNodeRank(newNodes[a.to]) - bfsNodeRank(newNodes[b.to]));
           
           nbs.forEach(nb => {
             if (!visited.has(nb.to)) {
@@ -543,7 +548,7 @@ class SnmpNetworkManagerCard extends HTMLElement {
     Object.entries(newNodes).forEach(([id, node]) => {
       const name = node.attrs?.name || id.split(':').pop();
       const n = { ...node, id };
-      if (node.kind === 'device') {
+      if (node.kind === 'device' || isMediaConverter(n)) {
         const isGateway = node.attrs?.is_gateway || name.toLowerCase().includes('gateway') || name.toLowerCase().includes('router') || name.toLowerCase().includes('firewall');
         if (isGateway) {
           gateways.push(n);
@@ -664,7 +669,7 @@ class SnmpNetworkManagerCard extends HTMLElement {
   _calculateConcentricLayout(newNodes, width, height) {
     const center_x = width / 2;
     const center_y = height / 2;
-    const gateways = []; const switches = []; const aps = []; const endpoints = [];
+    const gateways = []; const switches = []; const converters = []; const aps = []; const endpoints = [];
     
     Object.entries(newNodes).forEach(([id, node]) => {
       const name = node.attrs?.name || id.split(':').pop();
@@ -675,10 +680,12 @@ class SnmpNetworkManagerCard extends HTMLElement {
         if (isGateway) gateways.push(n);
         else if (isAP) aps.push(n);
         else switches.push(n);
-      } else if (node.kind === 'endpoint') endpoints.push(n);
+      } else if (isMediaConverter(n)) converters.push(n);
+      else if (node.kind === 'endpoint') endpoints.push(n);
     });
     
     aps.sort((a, b) => a.attrs.name.localeCompare(b.attrs.name));
+    converters.sort((a, b) => (a.attrs?.name || '').localeCompare(b.attrs?.name || ''));
     endpoints.sort((a, b) => (a.attrs.name || '').localeCompare(b.attrs.name || ''));
     
     gateways.forEach((node, i) => { node.x = center_x; node.y = center_y - 50 + (i * 50); this._nodes[node.id] = node; });
@@ -688,6 +695,14 @@ class SnmpNetworkManagerCard extends HTMLElement {
       const angle = (2 * Math.PI * i) / (switches.length || 1);
       node.x = center_x + switchRadius * Math.cos(angle);
       node.y = center_y + switchRadius * Math.sin(angle);
+      this._nodes[node.id] = node;
+    });
+    
+    const converterRadius = Math.min(width, height) * 0.26;
+    converters.forEach((node, i) => {
+      const angle = (2 * Math.PI * i) / (converters.length || 1);
+      node.x = center_x + converterRadius * Math.cos(angle);
+      node.y = center_y + converterRadius * Math.sin(angle);
       this._nodes[node.id] = node;
     });
     
@@ -753,15 +768,10 @@ class SnmpNetworkManagerCard extends HTMLElement {
       const current = queue.shift();
       const nbs = neighbors[current] || [];
       
-      // Sort neighbors: traverse device nodes (switches/APs) before endpoints.
-      // This helps group devices together in the tree hierarchy.
-      nbs.sort((a, b) => {
-        const typeA = newNodes[a.to]?.kind || '';
-        const typeB = newNodes[b.to]?.kind || '';
-        if (typeA === 'device' && typeB !== 'device') return -1;
-        if (typeA !== 'device' && typeB === 'device') return 1;
-        return 0;
-      });
+      // Sort neighbors: traverse device nodes (switches/APs), then media
+      // converters, before endpoints. This helps group devices together in
+      // the tree hierarchy.
+      nbs.sort((a, b) => bfsNodeRank(newNodes[a.to]) - bfsNodeRank(newNodes[b.to]));
       
       nbs.forEach(nb => {
         if (!visited.has(nb.to)) {
@@ -785,13 +795,7 @@ class SnmpNetworkManagerCard extends HTMLElement {
         while (subQueue.length > 0) {
           const current = subQueue.shift();
           const nbs = neighbors[current] || [];
-          nbs.sort((a, b) => {
-            const typeA = newNodes[a.to]?.kind || '';
-            const typeB = newNodes[b.to]?.kind || '';
-            if (typeA === 'device' && typeB !== 'device') return -1;
-            if (typeA !== 'device' && typeB === 'device') return 1;
-            return 0;
-          });
+          nbs.sort((a, b) => bfsNodeRank(newNodes[a.to]) - bfsNodeRank(newNodes[b.to]));
           
           nbs.forEach(nb => {
             if (!visited.has(nb.to)) {
@@ -847,7 +851,8 @@ class SnmpNetworkManagerCard extends HTMLElement {
         const radiusStep = Math.min(width, height) * 0.16;
         const minEndpointRadius = Math.min(width, height) * 0.42;
         
-        if (isSwitch) {
+        const isMC = isMediaConverter(node);
+        if (isSwitch || isMC) {
           r = depth * radiusStep;
         } else if (isAP) {
           r = depth * radiusStep;
@@ -887,7 +892,10 @@ class SnmpNetworkManagerCard extends HTMLElement {
       
       // If all children are endpoints (e.g. AP clients or switch access port clients),
       // arrange them in a clean circular cluster directly around this parent device node!
-      const allChildrenEndpoints = children.every(cId => newNodes[cId]?.kind === 'endpoint');
+      const allChildrenEndpoints = children.every(cId => {
+        const child = newNodes[cId];
+        return child?.kind === 'endpoint' && !isMediaConverter(child) && (adj[cId] || []).length === 0;
+      });
       if (allChildrenEndpoints && children.length > 0) {
         const numChildren = children.length;
         const clusterRadius = Math.min(65 + numChildren * 2.5, 120);
@@ -909,10 +917,12 @@ class SnmpNetworkManagerCard extends HTMLElement {
       let currentAngle = startAngle;
       const sectorWidth = endAngle - startAngle;
       
+      const nodeIsMC = isMediaConverter(node);
       children.forEach((childId, idx) => {
         const weight = weights[idx];
         const childSectorWidth = sectorWidth * (weight / totalWeight);
-        positionSubtree(childId, depth + 1, node.x, node.y, currentAngle, currentAngle + childSectorWidth);
+        const step = (nodeIsMC || isMediaConverter(newNodes[childId])) ? 0.5 : 1;
+        positionSubtree(childId, depth + step, node.x, node.y, currentAngle, currentAngle + childSectorWidth);
         currentAngle += childSectorWidth;
       });
     };
@@ -947,7 +957,8 @@ class SnmpNetworkManagerCard extends HTMLElement {
           children.forEach((childId, cIdx) => {
             const cWeight = childWeights[cIdx];
             const childSectorWidth = sectorWidth * (cWeight / totalChildWeight);
-            positionSubtree(childId, 1, rx, ry, childAngle, childAngle + childSectorWidth);
+            const step = (isMediaConverter(newNodes[rootId]) || isMediaConverter(newNodes[childId])) ? 0.5 : 1;
+            positionSubtree(childId, step, rx, ry, childAngle, childAngle + childSectorWidth);
             childAngle += childSectorWidth;
           });
         }
@@ -1037,7 +1048,7 @@ class SnmpNetworkManagerCard extends HTMLElement {
             
             const k2 = k * k;
             const maxDistSq = k2 * 6.25; // (2.5 * k)^2
-            const minSilence = (v.kind === 'device' ? 24 : 12) + (u.kind === 'device' ? 24 : 12) + 15;
+            const minSilence = ((v.kind === 'device' || isMediaConverter(v)) ? 24 : 12) + ((u.kind === 'device' || isMediaConverter(u)) ? 24 : 12) + 15;
             const minSilenceSq = minSilence * minSilence;
             
             // Only calculate Math.sqrt if we actually need it for force or collision
@@ -1069,7 +1080,9 @@ class SnmpNetworkManagerCard extends HTMLElement {
           const dx = v.x - u.x; const dy = v.y - u.y;
           const dist = Math.sqrt(dx * dx + dy * dy) || 1;
           
-          const targetDist = (v.kind === 'device' && u.kind === 'device') ? 100 : 70;
+          const vDev = v.kind === 'device' || isMediaConverter(v);
+          const uDev = u.kind === 'device' || isMediaConverter(u);
+          const targetDist = (vDev && uDev) ? 100 : 70;
           const strength = 0.04;
           const force = (dist - targetDist) * strength;
           
@@ -1324,6 +1337,8 @@ class SnmpNetworkManagerCard extends HTMLElement {
           .edge.speed-10g { stroke: #d500f9 !important; stroke-width: 3.5px !important; stroke-opacity: 0.8 !important; }
           .edge.speed-1g { stroke: var(--primary-color, #00e5ff) !important; stroke-width: 2px !important; stroke-opacity: 0.6 !important; }
           .edge.speed-100m { stroke: #ffab00 !important; stroke-width: 1.2px !important; stroke-opacity: 0.8 !important; stroke-dasharray: 4,3 !important; }
+          .edge.coax { stroke: #2dd4bf; stroke-width: 3px; stroke-dasharray: 6,3; stroke-opacity: 0.8; }
+          .edge.path-down { stroke: var(--error-color, #ff5252) !important; stroke-dasharray: 4,2 !important; animation: none !important; stroke-opacity: 0.85 !important; }
           
           @keyframes flow { to { stroke-dashoffset: -12; } }
           
@@ -1933,7 +1948,7 @@ class SnmpNetworkManagerCard extends HTMLElement {
     const mac = node.attrs?.mac || 'Unknown';
     const ip = node.attrs?.ip || 'Unknown';
     const state = node.attrs?.state || 'down';
-    const kind = node.kind === 'device' ? (node.attrs?.is_ap ? 'Access Point' : 'Network Infrastructure') : 'Client Endpoint';
+    const kind = isMediaConverter(node) ? 'Media converter' : (node.kind === 'device' ? (node.attrs?.is_ap ? 'Access Point' : 'Network Infrastructure') : 'Client Endpoint');
     const deviceId = node.attrs?.device_id;
     
     let stateLabel = 'Offline';
@@ -2460,7 +2475,8 @@ class SnmpNetworkManagerCard extends HTMLElement {
           const name = (n.attrs?.name || '').toLowerCase();
           return n.kind === 'device' && (n.attrs?.is_ap || name.startsWith('ap ') || name.startsWith('ap-') || name === 'ap' || id.includes(':ap:'));
         });
-        const endpoints = Object.entries(this._nodes).filter(([id, n]) => n.kind === 'endpoint');
+        const endpoints = Object.entries(this._nodes).filter(([id, n]) => n.kind === 'endpoint' && !isMediaConverter(n));
+        const converters = Object.entries(this._nodes).filter(([id, n]) => isMediaConverter(n));
         
         let onlineCount = 0;
         let offlineCount = 0;
@@ -2491,6 +2507,11 @@ class SnmpNetworkManagerCard extends HTMLElement {
             <ha-icon icon="mdi:lan-connect" class="summary-icon"></ha-icon>
             <span><strong>Endpoints:</strong> ${endpoints.length}</span>
           </div>
+          ${converters.length > 0 ? `
+          <div class="summary-item">
+            <ha-icon icon="mdi:transit-connection-variant" class="summary-icon"></ha-icon>
+            <span><strong>Media converters:</strong> ${converters.length}</span>
+          </div>` : ''}
           <div class="summary-separator" style="width: 1px; background: var(--divider-color); margin: 0 4px; align-self: stretch;"></div>
           <div class="summary-item">
             <ha-icon icon="mdi:check-circle" class="summary-icon" style="color: #00e676;"></ha-icon>
@@ -2540,7 +2561,10 @@ class SnmpNetworkManagerCard extends HTMLElement {
         const allNodes = Object.entries(this._nodes).map(([id, node]) => {
           let type = 'Client';
           let icon = 'mdi:lan-connect';
-          if (node.kind === 'device') {
+          if (isMediaConverter(node)) {
+            type = 'Media converter';
+            icon = 'mdi:transit-connection-variant';
+          } else if (node.kind === 'device') {
             const name = (node.attrs?.name || '').toLowerCase();
             const isGateway = node.attrs?.is_gateway || name.includes('gateway') || name.includes('router') || name.includes('firewall');
             const isAP = node.attrs?.is_ap || name.startsWith('ap ') || name.startsWith('ap-') || name === 'ap' || id.includes(':ap:');
@@ -2616,6 +2640,7 @@ class SnmpNetworkManagerCard extends HTMLElement {
         const switchesCount = filteredNodes.filter(item => item.type === 'Switch').length;
         const apsCount = filteredNodes.filter(item => item.type === 'Access Point').length;
         const endpointsCount = filteredNodes.filter(item => item.type === 'Client').length;
+        const convertersCount = filteredNodes.filter(item => item.type === 'Media converter').length;
 
         // Sort
         filteredNodes.sort((a, b) => {
@@ -2686,6 +2711,11 @@ class SnmpNetworkManagerCard extends HTMLElement {
               <ha-icon icon="mdi:lan-connect" class="summary-icon"></ha-icon>
               <span><strong>Endpoints:</strong> ${endpointsCount}</span>
             </div>
+            ${convertersCount > 0 ? `
+            <div class="summary-item">
+              <ha-icon icon="mdi:transit-connection-variant" class="summary-icon"></ha-icon>
+              <span><strong>Media converters:</strong> ${convertersCount}</span>
+            </div>` : ''}
             <div class="summary-separator" style="width: 1px; background: var(--divider-color); margin: 0 4px; align-self: stretch;"></div>
             <div class="summary-item">
               <ha-icon icon="mdi:check-circle" class="summary-icon" style="color: #00e676;"></ha-icon>
@@ -2810,9 +2840,9 @@ class SnmpNetworkManagerCard extends HTMLElement {
         // Programmatically identify all parent groups by scanning the edges
         const parentMap = new Map();
         
-        // Pre-initialize all kind === 'device' nodes as potential parent groups
+        // Pre-initialize all kind === 'device' nodes (and media converters) as potential parent groups
         Object.entries(this._nodes).forEach(([id, n]) => {
-          if (n.kind === 'device') {
+          if (n.kind === 'device' || isMediaConverter(n)) {
             parentMap.set(id, []);
           }
         });
@@ -2870,6 +2900,7 @@ class SnmpNetworkManagerCard extends HTMLElement {
         const displayedGateways = new Set();
         const displayedSwitches = new Set();
         const displayedAPs = new Set();
+        const displayedConverters = new Set();
         const displayedEndpoints = new Set();
         
         const filteredGroups = [];
@@ -2906,6 +2937,8 @@ class SnmpNetworkManagerCard extends HTMLElement {
               displayedGateways.add(parentId);
             } else if (isAP) {
               displayedAPs.add(parentId);
+            } else if (isMediaConverter(parentNode)) {
+              displayedConverters.add(parentId);
             } else if (parentNode.attrs?.integration === 'snmp_switch_manager') {
               displayedSwitches.add(parentId);
             }
@@ -2915,8 +2948,10 @@ class SnmpNetworkManagerCard extends HTMLElement {
               const cIsGateway = item.node.attrs?.is_gateway || cName.includes('gateway') || cName.includes('router') || cName.includes('firewall');
               const cIsAP = item.node.attrs?.is_ap || cName.startsWith('ap ') || cName.startsWith('ap-') || cName === 'ap' || item.id.includes(':ap:');
               
-              if (item.node.kind === 'endpoint') {
+              if (item.node.kind === 'endpoint' && !isMediaConverter(item.node)) {
                 displayedEndpoints.add(item.id);
+              } else if (isMediaConverter(item.node)) {
+                displayedConverters.add(item.id);
               } else if (cIsGateway) {
                 displayedGateways.add(item.id);
               } else if (cIsAP) {
@@ -2931,12 +2966,14 @@ class SnmpNetworkManagerCard extends HTMLElement {
         const totalGateways = displayedGateways.size;
         const totalSwitches = displayedSwitches.size;
         const totalAPs = displayedAPs.size;
+        const totalConverters = displayedConverters.size;
         const totalEndpoints = displayedEndpoints.size;
 
         const allDisplayedIds = new Set([
           ...displayedGateways,
           ...displayedSwitches,
           ...displayedAPs,
+          ...displayedConverters,
           ...displayedEndpoints
         ]);
         let onlineCount = 0;
@@ -2991,6 +3028,11 @@ class SnmpNetworkManagerCard extends HTMLElement {
               <ha-icon icon="mdi:lan-connect" class="summary-icon"></ha-icon>
               <span><strong>Endpoints:</strong> ${totalEndpoints}</span>
             </div>
+            ${totalConverters > 0 ? `
+            <div class="summary-item">
+              <ha-icon icon="mdi:transit-connection-variant" class="summary-icon"></ha-icon>
+              <span><strong>Media converters:</strong> ${totalConverters}</span>
+            </div>` : ''}
             <div class="summary-separator" style="width: 1px; background: var(--divider-color); margin: 0 4px; align-self: stretch;"></div>
             <div class="summary-item">
               <ha-icon icon="mdi:check-circle" class="summary-icon" style="color: #00e676;"></ha-icon>
@@ -3047,7 +3089,7 @@ class SnmpNetworkManagerCard extends HTMLElement {
                         ? rawName.replace(/[-_]/g, ' ').replace(/\b\w/g, c => c.toUpperCase()).replace(/([A-Za-z])'S\b/g, "$1's")
                         : rawName;
                       const state = item.node.attrs?.state || 'down';
-                      const childIcon = item.node.attrs?.is_ap ? 'mdi:access-point' : 'mdi:lan-connect';
+                      const childIcon = isMediaConverter(item.node) ? 'mdi:transit-connection-variant' : (item.node.attrs?.is_ap ? 'mdi:access-point' : 'mdi:lan-connect');
                       
                       let iconColor = '#00e676';
                       if (state === 'down') iconColor = 'var(--error-color)';
@@ -3164,20 +3206,36 @@ class SnmpNetworkManagerCard extends HTMLElement {
         }
       }
       
-      const title = `${srcName} -> ${dstName} (${portInfo}${speedStr})`;
+      const isCoax = edge.attrs?.link === 'coax';
+      let title;
+      if (isCoax) {
+        const phyRate = edge.attrs?.phy_rate;
+        let phyStr = '';
+        if (phyRate !== undefined && phyRate !== null && phyRate !== '') {
+          const phyNum = Number(phyRate);
+          if (Number.isFinite(phyNum)) {
+            phyStr = ` - ${phyNum >= 1000 ? `${Math.round(phyNum / 100) / 10} Gbps` : `${phyNum} Mbps`} PHY`;
+          }
+        }
+        title = `${srcName} -> ${dstName} (Coax link${phyStr})`;
+      } else {
+        title = `${srcName} -> ${dstName} (${portInfo}${speedStr})`;
+      }
       const edgeId = `edge-${edge.src.replace(/:/g, '_')}-${edge.dst.replace(/:/g, '_')}`;
       const hoverId = `edge-hover-${edge.src.replace(/:/g, '_')}-${edge.dst.replace(/:/g, '_')}`;
+      const edgeClass = `edge ${escapeHtml(edge.kind)}${speedClass}${isCoax ? ' coax' : ''}${edge.attrs?.path_down ? ' path-down' : ''}`;
       
       return `
         <line class="edge-hover" id="${escapeHtml(hoverId)}" x1="${src.x}" y1="${src.y}" x2="${dst.x}" y2="${dst.y}" stroke="rgba(0,0,0,0.01)" stroke-width="15" style="cursor: pointer; pointer-events: stroke;"><title>${escapeHtml(title)}</title></line>
-        <line class="edge ${escapeHtml(edge.kind)}${speedClass}" id="${escapeHtml(edgeId)}" x1="${src.x}" y1="${src.y}" x2="${dst.x}" y2="${dst.y}"><title>${escapeHtml(title)}</title></line>
+        <line class="${edgeClass}" id="${escapeHtml(edgeId)}" x1="${src.x}" y1="${src.y}" x2="${dst.x}" y2="${dst.y}"><title>${escapeHtml(title)}</title></line>
       `;
     }).join('');
 
     const customIcons = this._config.custom_icons || {};
 
     nodesG.innerHTML = Object.entries(this._nodes).map(([id, node]) => {
-      const radius = node.kind === 'device' ? 14 : 6;
+      const isMC = node.kind === 'endpoint' && isMediaConverter(node);
+      const radius = node.kind === 'device' ? 14 : (isMC ? 10 : 6);
       const name = node.attrs?.name || id.split(':').pop();
       const ip = node.attrs?.ip ? ` (${node.attrs.ip})` : '';
       const entity = node.attrs?.entity_id ? this._hass.states[node.attrs.entity_id] : null;
@@ -3202,35 +3260,42 @@ class SnmpNetworkManagerCard extends HTMLElement {
         displayName = displayName.substring(0, displayName.length - 8);
       }
       
-      const hoverText = `${displayName}${ip}${stateSuffix}`;
+      const pathNote = node.attrs?.path_note;
+      const hoverText = isMC
+        ? `${displayName}${ip} \u00b7 Media converter${pathNote ? ` \u00b7 ${pathNote}` : ''}`
+        : `${displayName}${ip}${stateSuffix}`;
       
       let icon = 'mdi:desktop-tower'; let specificKind = node.kind;
       let clientCountStr = '';
       
-      if (node.kind === 'device') {
+      if (isMC) {
+        icon = 'mdi:transit-connection-variant';
+        specificKind = 'media_converter';
+      } else if (node.kind === 'device') {
         const isGateway = node.attrs?.is_gateway || name.toLowerCase().includes('gateway') || name.toLowerCase().includes('router') || name.toLowerCase().includes('firewall');
         if (isGateway) { icon = 'mdi:shield-key'; specificKind = 'gateway'; }
         else if ((node.attrs && node.attrs.is_ap) || name.startsWith('AP') || name.toLowerCase().startsWith('ap ') || name.toLowerCase().startsWith('ap-') || name.toLowerCase() === 'ap') {
           icon = 'mdi:access-point';
           specificKind = 'ap';
-          const clientCount = this._edges.filter(e => e.dst === id && this._nodes[e.src]?.kind === 'endpoint').length;
+          const clientCount = this._edges.filter(e => e.dst === id && this._nodes[e.src]?.kind === 'endpoint' && !isMediaConverter(this._nodes[e.src])).length;
           clientCountStr = ` (${clientCount})`;
         }
         else {
           icon = 'mdi:router-network';
           specificKind = 'switch';
-          const wiredCount = this._edges.filter(e => e.dst === id && this._nodes[e.src]?.kind === 'endpoint').length;
+          const wiredCount = this._edges.filter(e => e.dst === id && this._nodes[e.src]?.kind === 'endpoint' && !isMediaConverter(this._nodes[e.src])).length;
           if (wiredCount > 0) clientCountStr = ` (${wiredCount})`;
         }
       } else if (node.kind === 'endpoint') icon = 'mdi:lan-connect';
 
       if (customIcons[name]) icon = customIcons[name];
+      else if (isMC) { if (customIcons.media_converter) icon = customIcons.media_converter; }
       else if (customIcons[node.kind]) icon = customIcons[node.kind];
       else if (customIcons[specificKind]) icon = customIcons[specificKind];
 
       const showEndpointLabels = this._config.show_endpoint_labels || 'auto';
       let showText = false;
-      if (node.kind === 'device') {
+      if (node.kind === 'device' || isMC) {
         showText = true;
       } else if (node.kind === 'endpoint') {
         if (showEndpointLabels === 'always') {
@@ -3246,7 +3311,7 @@ class SnmpNetworkManagerCard extends HTMLElement {
       const unlinkedClass = (showUnlinked && !node.attrs?.device_id) ? 'unlinked' : '';
 
       const nodeKey = `node-${id.replace(/:/g, '_')}`;
-      if (node.kind === 'device') {
+      if (node.kind === 'device' || isMC) {
         return `
           <g class="node ${specificKind} ${stateClass} ${unlinkedClass}" id="${escapeHtml(nodeKey)}" transform="translate(${node.x},${node.y})" data-id="${escapeHtml(id)}">
             <title>${escapeHtml(hoverText)}${escapeHtml(clientCountStr)}</title>

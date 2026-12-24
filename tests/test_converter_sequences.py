@@ -368,8 +368,8 @@ class TestRow12(SequencesBase):
 
     def test_row12_switches_off(self):
         self.check(self.h.poll(), OK, counts={RA: 0, RB: 0})
-        # Room switch MACs still in the loft FDB: Pass 3 adds live edges,
-        # which must not reset the missed-row counts.
+        # Room switch MACs still in the FDB on the polled switch: Pass 3 adds
+        # live edges, which must not reset the missed-row counts.
         self.check(self.h.poll(rows3=()), OK, counts={RA: 1, RB: 1}, offline=frozenset())
         self.check(self.h.poll(rows3=()), OK, counts={RA: 2, RB: 2}, offline=frozenset())
         self.check(self.h.poll(rows3=(), fdb=FDB_NO_ROOMSW), OK, counts={RA: 3, RB: 3},
