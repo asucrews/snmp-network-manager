@@ -1686,6 +1686,29 @@ def apply_ap_uplink_overrides(
                             if cand_str and cand_str.lower() != "unknown":
                                 bridge_port = cand_str
                                 break
+                    if bridge_port == "Uplink":
+                        # No live FDB edge (e.g. the post-7.5 re-run after the
+                        # endpoint purge): keep the real port of the live lldp
+                        # edge from the same parent that is about to be
+                        # replaced, if it has one.
+                        for edge in edges:
+                            if edge.get("kind") != "lldp":
+                                continue
+                            if edge.get("src") != parent_nid:
+                                continue
+                            if edge.get("dst") != nid:
+                                continue
+                            if (edge.get("attrs") or {}).get("is_historical"):
+                                continue
+                            cand = (edge.get("attrs") or {}).get("bridge_port")
+                            cand_str = str(cand).strip() if cand is not None else ""
+                            if (
+                                cand_str
+                                and cand_str.lower() != "unknown"
+                                and cand_str != "Uplink"
+                            ):
+                                bridge_port = cand_str
+                                break
 
                 # Remove existing uplink edges for this AP (as src or lldp dst)
                 edges = [

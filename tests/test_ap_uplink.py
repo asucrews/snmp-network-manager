@@ -1213,6 +1213,114 @@ class TestApUplinkSwitchMacs(unittest.TestCase):
             ],
         )
 
+    def test_port_survives_second_override_pass_without_fdb_edge(self):
+        ap_nid = "endpoint:02:00:00:00:0A:01"
+        parent_nid = "device:Test-Switch"
+        merged_nodes = {
+            ap_nid: {
+                "kind": "endpoint",
+                "attrs": {
+                    "name": "Test AP",
+                    "mac": "02:00:00:00:0A:01",
+                    "is_ap": True,
+                    "device_id": "ap_dev_1",
+                },
+            },
+            parent_nid: {
+                "kind": "device",
+                "attrs": {
+                    "name": "Test Switch",
+                    "mac": None,
+                },
+            },
+        }
+        fdb_edge = {
+            "kind": "fdb",
+            "src": ap_nid,
+            "dst": parent_nid,
+            "attrs": {"bridge_port": "Slot0/2"},
+        }
+        dev_reg = _FakeDeviceRegistry([_FakeDevice("ap_dev_1", "Test AP")])
+        ent_reg = _FakeEntityRegistry(
+            [_FakeEntityEntry("sensor.test_ap_uplink_mac", "ap_dev_1")]
+        )
+        states = {"sensor.test_ap_uplink_mac": "02:00:00:00:0B:01"}
+        switch_macs = {topology_mod.normalize_mac("02:00:00:00:0B:01"): parent_nid}
+        expected_uplink = {
+            "kind": "lldp",
+            "src": parent_nid,
+            "dst": ap_nid,
+            "attrs": {"type": "ethernet", "bridge_port": "Slot0/2"},
+        }
+
+        # First pass (Step 5.5): live FDB edge supplies the real port.
+        pass_1 = self._run_override(
+            merged_nodes, [fdb_edge], dev_reg, ent_reg, states,
+            switch_macs=switch_macs,
+        )
+        self.assertEqual(pass_1, [expected_uplink])
+
+        # Second pass (post-7.5, FDB edge gone): the live lldp port is kept.
+        pass_2 = self._run_override(
+            merged_nodes, pass_1, dev_reg, ent_reg, states,
+            switch_macs=switch_macs,
+        )
+        self.assertEqual(pass_2, [expected_uplink])
+
+    def test_historical_lldp_port_is_not_reused(self):
+        ap_nid = "endpoint:02:00:00:00:0A:01"
+        parent_nid = "device:Test-Switch"
+        merged_nodes = {
+            ap_nid: {
+                "kind": "endpoint",
+                "attrs": {
+                    "name": "Test AP",
+                    "mac": "02:00:00:00:0A:01",
+                    "is_ap": True,
+                    "device_id": "ap_dev_1",
+                },
+            },
+            parent_nid: {
+                "kind": "device",
+                "attrs": {
+                    "name": "Test Switch",
+                    "mac": None,
+                },
+            },
+        }
+        historical_edge = {
+            "kind": "lldp",
+            "src": parent_nid,
+            "dst": ap_nid,
+            "attrs": {"type": "ethernet", "bridge_port": "Slot0/2", "is_historical": True},
+        }
+        dev_reg = _FakeDeviceRegistry([_FakeDevice("ap_dev_1", "Test AP")])
+        ent_reg = _FakeEntityRegistry(
+            [_FakeEntityEntry("sensor.test_ap_uplink_mac", "ap_dev_1")]
+        )
+        switch_macs = {topology_mod.normalize_mac("02:00:00:00:0B:01"): parent_nid}
+
+        result_edges = self._run_override(
+            merged_nodes,
+            [historical_edge],
+            dev_reg,
+            ent_reg,
+            {"sensor.test_ap_uplink_mac": "02:00:00:00:0B:01"},
+            switch_macs=switch_macs,
+        )
+
+        self.assertEqual(
+            result_edges,
+            [
+                {
+                    "kind": "lldp",
+                    "src": parent_nid,
+                    "dst": ap_nid,
+                    "attrs": {"type": "ethernet", "bridge_port": "Uplink"},
+                }
+            ],
+        )
+
     def test_unknown_fdb_port_keeps_uplink_label(self):
         ap_nid = "endpoint:02:00:00:00:0A:01"
         parent_nid = "device:Test-Switch"
