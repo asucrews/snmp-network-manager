@@ -10,6 +10,8 @@ This module imports nothing from Home Assistant so the pure view logic
 stays testable with plain dicts.
 """
 
+import re
+
 MEDIA_CONVERTER_DOMAINS = frozenset({"gocoax"})
 
 
@@ -58,3 +60,528 @@ def get_media_converter_macs(dev_reg) -> set:
             if norm:
                 macs.add(norm)
     return macs
+
+
+def _iter_devices(dev_reg):
+    """Yield device entries from a real or stub device registry."""
+    devices = getattr(dev_reg, "devices", None)
+    if devices is None:
+        return []
+    if isinstance(devices, dict):
+        return list(devices.values())
+    return list(devices)
+
+
+def _entries_for_device(ent_reg, device_id):
+    """Return registry entries for a device from a real or stub registry."""
+    if ent_reg is None or not device_id:
+        return []
+    method = getattr(ent_reg, "async_entries_for_device", None)
+    if callable(method):
+        try:
+            return list(
+                method(device_id, include_disabled_entities=False) or []
+            )
+        except TypeError:
+            try:
+                return list(method(device_id) or [])
+            except Exception:
+                return []
+        except Exception:
+            return []
+    found = []
+    for entry in getattr(ent_reg, "entities", None) or []:
+        if getattr(entry, "device_id", None) == device_id:
+            found.append(entry)
+    return found
+
+
+def _device_area(dev) -> str | None:
+    area = getattr(dev, "area_id", None)
+    if area is None or (isinstance(area, bool)):
+        return None
+    area = str(area).strip()
+    return area or None
+
+
+def _converter_domain(dev) -> str | None:
+    for ident in getattr(dev, "identifiers", None) or []:
+        try:
+            domain = ident[0] if len(ident) >= 1 else None
+        except TypeError:
+            continue
+        if domain in MEDIA_CONVERTER_DOMAINS:
+            return domain
+    return None
+
+
+def _mac_connections(dev) -> set:
+    macs: set = set()
+    for conn in getattr(dev, "connections", None) or []:
+        try:
+            if len(conn) < 2:
+                continue
+            c_type, c_val = conn[0], conn[1]
+        except TypeError:
+            continue
+        if c_type != "mac" or c_val is None:
+            continue
+        norm = _normalize_mac(c_val)
+        if norm:
+            macs.add(norm)
+    return macs
+
+
+def read_gocoax_status(states, entries, ignore_suffixes=()):
+    """Read link status and PHY peer suffixes for one goCoax device.
+
+    ``states`` are state objects with ``entity_id``/``state`` (for example
+    ``hass.states.async_all()``); ``entries`` are that device's registry
+    entries with ``entity_id``/``platform``/``unique_id``. Suffixes in
+    ``ignore_suffixes`` match more than one converter and cannot identify a
+    peer, so they are dropped from ``peers``.
+    """
+    ignored = {str(s).upper() for s in ignore_suffixes or ()}
+    states_by_id = {}
+    for state in states or ():
+        entity_id = getattr(state, "entity_id", None)
+        if entity_id:
+            states_by_id[entity_id] = state
+    link_state = None
+    peer_rates: dict = {}
+    for entry in entries or ():
+        if getattr(entry, "platform", None) != "gocoax":
+            continue
+        unique_id = str(getattr(entry, "unique_id", "") or "")
+        entity_id = getattr(entry, "entity_id", None)
+        state_obj = states_by_id.get(entity_id)
+        state_val = getattr(state_obj, "state", None)
+        if unique_id.endswith("_link_status") or str(entity_id or "").endswith(
+            "_link_status"
+        ):
+            link_state = state_val
+            continue
+        match = re.match(r"^.*_phy_tx_([0-9A-Fa-f]{6})$", unique_id)
+        if not match:
+            continue
+        suffix = match.group(1).upper()
+        if suffix in ignored:
+            continue
+        try:
+            rate = float(str(state_val).strip())
+        except (ValueError, TypeError, AttributeError):
+            continue
+        peer_rates[suffix] = int(rate) if rate.is_integer() else rate
+    readable = link_state in ("on", "off")
+    return {
+        "readable": readable,
+        "link": link_state == "on",
+        "peers": set(peer_rates),
+        "peer_rates": peer_rates,
+    }
+
+
+CONVERTER_STATUS_READERS = {"gocoax": read_gocoax_status}
+
+
+def _unknown_status():
+    return {"readable": False, "link": False, "peers": set(), "peer_rates": {}}
+
+
+def collect_inputs(hass, dev_reg, ent_reg, snapshot):
+    """Build the plain-dict inputs ``build_view`` needs from HA registries.
+
+    Returns ``{"converters": ..., "switch_areas": ...}`` where converters
+    maps normalized MAC to device id, area id, domain and resolved status,
+    and switch_areas maps switch node id to its set of area ids.
+    """
+    devices = _iter_devices(dev_reg)
+    by_id = {}
+    for dev in devices:
+        dev_id = getattr(dev, "id", None)
+        if dev_id is not None:
+            by_id[dev_id] = dev
+    converters: dict = {}
+    for dev in devices:
+        domain = _converter_domain(dev)
+        if domain is None:
+            continue
+        area_id = _device_area(dev)
+        for norm in _mac_connections(dev):
+            converters[norm] = {
+                "device_id": getattr(dev, "id", None),
+                "area_id": area_id,
+                "domain": domain,
+            }
+    try:
+        states = hass.states.async_all() if hass is not None else []
+    except Exception:
+        states = []
+    suffix_counts: dict = {}
+    for norm in converters:
+        suffix = norm[-6:] if len(norm) >= 6 else norm
+        suffix_counts[suffix] = suffix_counts.get(suffix, 0) + 1
+    shared = {s for s, c in suffix_counts.items() if c > 1}
+    for norm, info in converters.items():
+        reader = CONVERTER_STATUS_READERS.get(info.get("domain"))
+        entries = _entries_for_device(ent_reg, info.get("device_id"))
+        if reader is None:
+            info["status"] = _unknown_status()
+        else:
+            info["status"] = reader(states, entries, shared)
+    nodes = ((snapshot or {}).get("graph", {}) or {}).get("nodes", {}) or {}
+    ssm_by_name: dict = {}
+    mac_areas: dict = {}
+    for dev in devices:
+        area_id = _device_area(dev)
+        if area_id is None:
+            continue
+        name = getattr(dev, "name", None)
+        if name:
+            ssm_by_name.setdefault(str(name), []).append(dev)
+        for norm in _mac_connections(dev):
+            mac_areas.setdefault(norm, set()).add(area_id)
+    switch_areas: dict = {}
+    for nid, node in nodes.items():
+        if not nid.startswith("device:"):
+            continue
+        areas: set = set()
+        attrs = (node or {}).get("attrs", {}) or {}
+        owned = by_id.get(attrs.get("device_id"))
+        if owned is not None:
+            area_id = _device_area(owned)
+            if area_id is not None:
+                areas.add(area_id)
+        suffix = nid.split(":", 1)[1]
+        for dev in ssm_by_name.get(suffix, []):
+            for ident in getattr(dev, "identifiers", None) or []:
+                try:
+                    domain = ident[0] if len(ident) >= 1 else None
+                except TypeError:
+                    continue
+                if domain == "snmp_switch_manager":
+                    area_id = _device_area(dev)
+                    if area_id is not None:
+                        areas.add(area_id)
+                    break
+        node_mac = _normalize_mac(attrs.get("mac"))
+        if node_mac:
+            areas |= mac_areas.get(node_mac, set())
+        switch_areas[nid] = areas
+    return {"converters": converters, "switch_areas": switch_areas}
+
+
+def _edge_attrs(edge):
+    attrs = (edge or {}).get("attrs", {}) or {}
+    return attrs if isinstance(attrs, dict) else {}
+
+
+def _is_live(edge) -> bool:
+    return not _edge_attrs(edge).get("is_historical")
+
+
+def _status_of(converters, norm) -> dict:
+    info = (converters or {}).get(norm) or {}
+    status = info.get("status") or {}
+    return {
+        "readable": bool(status.get("readable")),
+        "link": bool(status.get("link")),
+        "peers": set(status.get("peers") or ()),
+        "peer_rates": dict(status.get("peer_rates") or {}),
+    }
+
+
+def _suffix(norm) -> str:
+    return norm[-6:] if len(norm) >= 6 else norm
+
+
+def _children_of(edges, nid) -> set:
+    children = set()
+    for edge in edges:
+        kind = edge.get("kind")
+        if kind == "fdb" and edge.get("dst") == nid:
+            children.add(edge.get("src"))
+        elif kind == "lldp" and edge.get("src") == nid:
+            children.add(edge.get("dst"))
+    return {c for c in children if c}
+
+
+def build_view(snapshot, inputs, enabled):
+    """Build the map output with media converter segments and outages.
+
+    Stored data stays truth: no path edge is stored, and the snapshot given
+    is never mutated. Copies are made of every node/edge dict that changes,
+    and a new edge list is returned. With ``enabled`` off, the snapshot is
+    returned unchanged.
+    """
+    if not enabled:
+        return snapshot
+    graph = ((snapshot or {}).get("graph", {}) or {})
+    stored_nodes = graph.get("nodes", {}) or {}
+    stored_edges = graph.get("edges", []) or []
+    converters = (inputs or {}).get("converters", {}) or {}
+    switch_areas = (inputs or {}).get("switch_areas", {}) or {}
+    walk_ok = set((snapshot or {}).get("lldp_ok", []) or [])
+
+    node_by_mac = {}
+    for nid, node in stored_nodes.items():
+        if (node or {}).get("kind") != "endpoint":
+            continue
+        mac = _normalize_mac(((node or {}).get("attrs", {}) or {}).get("mac"))
+        if mac:
+            node_by_mac.setdefault(mac, nid)
+
+    new_nodes = {}
+    for nid, node in stored_nodes.items():
+        attrs = ((node or {}).get("attrs", {}) or {})
+        mac = _normalize_mac(attrs.get("mac"))
+        if mac and mac in converters:
+            node = {**node, "attrs": {**attrs, "media_converter": True}}
+        new_nodes[nid] = node
+
+    def writable(nid):
+        node = new_nodes[nid]
+        attrs = (node.get("attrs", {}) or {})
+        fresh = {**node, "attrs": {**attrs}}
+        new_nodes[nid] = fresh
+        return fresh
+
+    trunks: dict = {}
+    for edge in stored_edges:
+        if edge.get("kind") != "lldp":
+            continue
+        attrs = _edge_attrs(edge)
+        if attrs.get("via") is not None:
+            continue
+        src = edge.get("src")
+        port = attrs.get("bridge_port")
+        if not isinstance(src, str) or not src.startswith("device:"):
+            continue
+        if not port:
+            continue
+        trunks.setdefault((src, port), []).append(edge)
+
+    def stored_parents(nid):
+        return [
+            e
+            for e in stored_edges
+            if (e.get("kind") == "fdb" and e.get("src") == nid)
+            or (e.get("kind") == "lldp" and e.get("dst") == nid)
+        ]
+
+    drop_indices: set = set()
+    added_edges: list = []
+    ordered_trunks = sorted(trunks.items(), key=lambda kv: (kv[0][0], str(kv[0][1])))
+    for (switch_id, port), _lldp_edges in ordered_trunks:
+        members = []
+        for norm in sorted(converters):
+            nid = node_by_mac.get(norm)
+            if nid is None:
+                continue
+            seen_on = (
+                ((stored_nodes[nid].get("attrs", {}) or {}).get(
+                    "converter_seen_on"
+                )
+                    or [])
+            )
+            if not any(
+                list(hit)[:2] == [switch_id, port] for hit in seen_on
+            ):
+                continue
+            if stored_parents(nid):
+                continue
+            members.append(norm)
+        near = [
+            norm
+            for norm in members
+            if (converters[norm] or {}).get("area_id")
+            and (converters[norm] or {}).get("area_id")
+            in (switch_areas.get(switch_id) or set())
+        ]
+        if len(near) != 1:
+            continue
+        near_mac = near[0]
+        near_nid = node_by_mac[near_mac]
+        candidates: dict = {}
+        for norm in members:
+            if norm == near_mac:
+                continue
+            area_id = (converters[norm] or {}).get("area_id")
+            if not area_id:
+                continue
+            matches = [
+                e
+                for e in trunks[(switch_id, port)]
+                if area_id in (switch_areas.get(e.get("dst")) or set())
+                and stored_parents(e.get("dst")) == [e]
+            ]
+            if len(matches) == 1:
+                candidates[norm] = matches[0]
+        by_dst: dict = {}
+        for norm, edge in candidates.items():
+            by_dst.setdefault(edge.get("dst"), []).append(norm)
+        pairs = {
+            norm: edge
+            for norm, edge in candidates.items()
+            if len(by_dst[edge.get("dst")]) == 1
+        }
+        if not pairs:
+            continue
+        for index, edge in enumerate(stored_edges):
+            if edge in trunks[(switch_id, port)] and edge.get("dst") in {
+                e.get("dst") for e in pairs.values()
+            }:
+                drop_indices.add(index)
+        seen_hits = [
+            list(hit)
+            for hit in (
+                (stored_nodes[near_nid].get("attrs", {}) or {}).get(
+                    "converter_seen_on"
+                )
+                or []
+            )
+            if list(hit)[:2] == [switch_id, port]
+        ]
+        near_speed = next(
+            (hit[2] for hit in seen_hits if len(hit) > 2 and hit[2] is not None),
+            None,
+        )
+        near_attrs = {"bridge_port": port, "port_name": port,
+                      "via": "media_converter"}
+        if near_speed is not None:
+            near_attrs["speed"] = near_speed
+        seg_edges = [{
+            "kind": "fdb",
+            "src": near_nid,
+            "dst": switch_id,
+            "attrs": near_attrs,
+        }]
+        near_status = _status_of(converters, near_mac)
+        for norm, edge in sorted(pairs.items()):
+            far_nid = node_by_mac[norm]
+            far_status = _status_of(converters, norm)
+            rate = near_status["peer_rates"].get(_suffix(norm))
+            if rate is None:
+                rate = far_status["peer_rates"].get(_suffix(near_mac))
+            coax_attrs = {"bridge_port": "Coax", "link": "coax",
+                          "via": "media_converter"}
+            if rate is not None:
+                coax_attrs["phy_rate"] = rate
+            seg_edges.append({
+                "kind": "fdb",
+                "src": far_nid,
+                "dst": near_nid,
+                "attrs": coax_attrs,
+            })
+            seg_edges.append({
+                "kind": "lldp",
+                "src": far_nid,
+                "dst": edge.get("dst"),
+                "attrs": {"via": "media_converter"},
+            })
+        added_edges.extend(seg_edges)
+        if switch_id not in walk_ok:
+            continue
+        live_by_dst = {
+            e.get("dst"): _is_live(e) for e in trunks[(switch_id, port)]
+        }
+
+        def seen(norm, others):
+            for other in others:
+                if other == norm:
+                    continue
+                other_status = _status_of(converters, other)
+                if (
+                    other_status["readable"]
+                    and _suffix(norm) in other_status["peers"]
+                ):
+                    return True
+            return False
+
+        all_members = [near_mac] + sorted(pairs)
+        a0_status = _status_of(converters, near_mac)
+        a0_ok = (
+            any(live_by_dst.get(e.get("dst")) for e in pairs.values())
+            or (a0_status["readable"] and a0_status["link"])
+            or seen(near_mac, all_members)
+        )
+        cut: dict = {}
+        for norm, edge in pairs.items():
+            dst = edge.get("dst")
+            if live_by_dst.get(dst):
+                continue
+            far_status = _status_of(converters, norm)
+            if not a0_ok:
+                cut[dst] = near_mac
+            elif not (far_status["readable"] or seen(norm, all_members)):
+                cut[dst] = norm
+        if not cut:
+            for norm in all_members:
+                status = _status_of(converters, norm)
+                if status["readable"]:
+                    continue
+                if norm == near_mac:
+                    proven = a0_ok
+                else:
+                    proven = (
+                        bool(live_by_dst.get(pairs[norm].get("dst")))
+                        or seen(norm, all_members)
+                    )
+                if proven:
+                    node = writable(node_by_mac[norm])
+                    node["attrs"]["state"] = "up"
+                    node["attrs"]["path_note"] = "status not readable"
+            continue
+        for dst, cause in cut.items():
+            cause_status = _status_of(converters, cause)
+            cause_node = writable(node_by_mac[cause])
+            if cause_status["readable"]:
+                cause_node["attrs"]["state"] = "up"
+                cause_node["attrs"]["path_note"] = "coax link down"
+            else:
+                cause_node["attrs"]["state"] = "down"
+        cause_nids = {node_by_mac[cause] for cause in cut.values()}
+        for edge in seg_edges:
+            attrs = edge.get("attrs", {}) or {}
+            if attrs.get("via") != "media_converter":
+                continue
+            if edge.get("kind") == "lldp" and edge.get("dst") in cut:
+                attrs["path_down"] = True
+            elif edge.get("kind") == "fdb" and edge.get("dst") == near_nid:
+                # Coax line: all of them when the near adapter is a cause,
+                # else only the cause's own line.
+                if near_mac in set(cut.values()) or edge.get("src") in cause_nids:
+                    attrs["path_down"] = True
+            elif (
+                edge.get("src") == near_nid
+                and edge.get("dst") == switch_id
+                and near_mac in set(cut.values())
+                and not _status_of(converters, near_mac)["readable"]
+            ):
+                attrs["path_down"] = True
+        output_edges = [
+            e for i, e in enumerate(stored_edges) if i not in drop_indices
+        ] + added_edges
+        for dst, cause in cut.items():
+            cause_name = (
+                new_nodes[node_by_mac[cause]]["attrs"].get("name")
+                or node_by_mac[cause]
+            )
+            queue = [dst]
+            visited = set()
+            while queue:
+                current = queue.pop(0)
+                if current in visited:
+                    continue
+                visited.add(current)
+                if current in new_nodes:
+                    node = writable(current)
+                    node["attrs"]["state"] = "down"
+                    node["attrs"]["path_note"] = f"offline: behind {cause_name}"
+                queue.extend(_children_of(output_edges, current) - visited)
+
+    out_edges = [
+        e for i, e in enumerate(stored_edges) if i not in drop_indices
+    ] + added_edges
+    out_graph = {**graph, "nodes": new_nodes, "edges": out_edges}
+    return {**snapshot, "graph": out_graph}

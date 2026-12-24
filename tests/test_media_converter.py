@@ -1,0 +1,990 @@
+import copy
+import os
+import sys
+import unittest
+from types import SimpleNamespace
+from unittest import mock
+
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+
+media_converter = None
+
+
+def setUpModule():
+    global media_converter
+    from custom_components.snmp_network_manager import (
+        media_converter as _media_converter,
+    )
+
+    media_converter = _media_converter
+
+
+A0_MAC = "02:00:00:00:00:A0"
+F1_MAC = "02:00:00:00:00:B1"
+F2_MAC = "02:00:00:00:00:C2"
+A0N = "0200000000A0"
+F1N = "0200000000B1"
+F2N = "0200000000C2"
+A0_ID = "endpoint:02:00:00:00:00:A0"
+F1_ID = "endpoint:02:00:00:00:00:B1"
+F2_ID = "endpoint:02:00:00:00:00:C2"
+SW_A = "device:switch_a"
+SW_B = "device:switch_b"
+SW_C = "device:switch_c"
+AP_B = "device:ap_b"
+CLIENT_B = "endpoint:02:00:00:00:00:D4"
+CLIENT_C = "endpoint:02:00:00:00:00:E5"
+WIFI_B = "endpoint:02:00:00:00:00:F6"
+
+
+def make_status(readable=True, link=True, peer_rates=None):
+    rates = dict(peer_rates or {})
+    return {
+        "readable": readable,
+        "link": link,
+        "peers": set(rates),
+        "peer_rates": rates,
+    }
+
+
+HEALTHY_A0 = make_status(True, True, {"0000B1": 3526, "0000C2": 3482})
+HEALTHY_F1 = make_status(True, True, {"0000A0": 3526})
+HEALTHY_F2 = make_status(True, True, {"0000A0": 3482})
+DARK = make_status(False, False, {})
+
+
+def make_fixture(
+    live_b=True,
+    live_c=True,
+    a0_status=None,
+    f1_status=None,
+    f2_status=None,
+    lldp_ok=(SW_A,),
+    a0_area="area_a",
+    f1_area="area_b",
+    f2_area="area_c",
+    seen_on_speed=2500,
+    switch_b_state="up",
+    switch_c_state="up",
+    extra_converters=None,
+):
+    nodes = {
+        A0_ID: {
+            "kind": "endpoint",
+            "attrs": {
+                "mac": A0_MAC,
+                "name": "Near Adapter",
+                "state": "up",
+                "converter_seen_on": [[SW_A, "Port1", seen_on_speed]],
+            },
+        },
+        F1_ID: {
+            "kind": "endpoint",
+            "attrs": {
+                "mac": F1_MAC,
+                "name": "Far One Adapter",
+                "state": "up",
+                "converter_seen_on": [[SW_A, "Port1", seen_on_speed]],
+            },
+        },
+        F2_ID: {
+            "kind": "endpoint",
+            "attrs": {
+                "mac": F2_MAC,
+                "name": "Far Two Adapter",
+                "state": "up",
+                "converter_seen_on": [[SW_A, "Port1", seen_on_speed]],
+            },
+        },
+        SW_A: {"kind": "device", "attrs": {"name": "switch_a", "state": "up"}},
+        SW_B: {
+            "kind": "device",
+            "attrs": {"name": "switch_b", "state": switch_b_state},
+        },
+        SW_C: {
+            "kind": "device",
+            "attrs": {"name": "switch_c", "state": switch_c_state},
+        },
+        AP_B: {"kind": "device", "attrs": {"name": "ap_b", "state": "up"}},
+        CLIENT_B: {
+            "kind": "endpoint",
+            "attrs": {"mac": "02:00:00:00:00:D4", "name": "wired-b", "state": "up"},
+        },
+        CLIENT_C: {
+            "kind": "endpoint",
+            "attrs": {"mac": "02:00:00:00:00:E5", "name": "wired-c", "state": "up"},
+        },
+        WIFI_B: {
+            "kind": "endpoint",
+            "attrs": {"mac": "02:00:00:00:00:F6", "name": "wifi-b", "state": "up"},
+        },
+    }
+    edges = [
+        {
+            "kind": "lldp",
+            "src": SW_A,
+            "dst": SW_B,
+            "attrs": {"bridge_port": "Port1", "port_name": "Port1"},
+        },
+        {
+            "kind": "lldp",
+            "src": SW_A,
+            "dst": SW_C,
+            "attrs": {"bridge_port": "Port1", "port_name": "Port1"},
+        },
+        {
+            "kind": "fdb",
+            "src": CLIENT_B,
+            "dst": SW_B,
+            "attrs": {"bridge_port": "Port2", "port_name": "Port2"},
+        },
+        {
+            "kind": "fdb",
+            "src": CLIENT_C,
+            "dst": SW_C,
+            "attrs": {"bridge_port": "Port2", "port_name": "Port2"},
+        },
+        {
+            "kind": "lldp",
+            "src": SW_B,
+            "dst": AP_B,
+            "attrs": {"bridge_port": "Port5", "port_name": "Port5"},
+        },
+        {
+            "kind": "fdb",
+            "src": WIFI_B,
+            "dst": AP_B,
+            "attrs": {"type": "wifi"},
+        },
+    ]
+    if not live_b:
+        edges[0] = {
+            **edges[0],
+            "attrs": {**edges[0]["attrs"], "is_historical": True},
+        }
+    if not live_c:
+        edges[1] = {
+            **edges[1],
+            "attrs": {**edges[1]["attrs"], "is_historical": True},
+        }
+    converters = {
+        A0N: {
+            "device_id": "dev_a0",
+            "area_id": a0_area,
+            "domain": "gocoax",
+            "status": copy.deepcopy(a0_status if a0_status is not None else HEALTHY_A0),
+        },
+        F1N: {
+            "device_id": "dev_f1",
+            "area_id": f1_area,
+            "domain": "gocoax",
+            "status": copy.deepcopy(f1_status if f1_status is not None else HEALTHY_F1),
+        },
+        F2N: {
+            "device_id": "dev_f2",
+            "area_id": f2_area,
+            "domain": "gocoax",
+            "status": copy.deepcopy(f2_status if f2_status is not None else HEALTHY_F2),
+        },
+    }
+    if extra_converters:
+        converters.update(copy.deepcopy(extra_converters))
+    snapshot = {
+        "graph": {"nodes": nodes, "edges": edges},
+        "lldp_ok": list(lldp_ok),
+    }
+    inputs = {
+        "converters": converters,
+        "switch_areas": {
+            SW_A: {"area_a"},
+            SW_B: {"area_b"},
+            SW_C: {"area_c"},
+        },
+    }
+    return snapshot, inputs
+
+
+def edge_key(edge):
+    return (
+        edge.get("kind"),
+        edge.get("src"),
+        edge.get("dst"),
+        tuple(sorted((edge.get("attrs", {}) or {}).items())),
+    )
+
+
+def edge_keys(edges):
+    return sorted(edge_key(e) for e in edges)
+
+
+class _FakeState:
+    def __init__(self, entity_id, state):
+        self.entity_id = entity_id
+        self.state = state
+
+
+class _FakeEntry:
+    def __init__(self, entity_id, device_id, platform, unique_id):
+        self.entity_id = entity_id
+        self.device_id = device_id
+        self.platform = platform
+        self.unique_id = unique_id
+
+
+class _FakeDevice:
+    def __init__(self, dev_id, name, connections=None, identifiers=None, area_id=None):
+        self.id = dev_id
+        self.name = name
+        self.connections = connections or set()
+        self.identifiers = identifiers or set()
+        self.area_id = area_id
+
+
+class TestMapping(unittest.TestCase):
+    def test_u1_shape_draws_path_with_p6_edges(self):
+        snapshot, inputs = make_fixture()
+        out = media_converter.build_view(snapshot, inputs, True)
+        self.assertEqual(
+            edge_keys(out["graph"]["edges"]),
+            edge_keys([
+                {
+                    "kind": "fdb",
+                    "src": A0_ID,
+                    "dst": SW_A,
+                    "attrs": {
+                        "bridge_port": "Port1",
+                        "port_name": "Port1",
+                        "speed": 2500,
+                        "via": "media_converter",
+                    },
+                },
+                {
+                    "kind": "fdb",
+                    "src": F1_ID,
+                    "dst": A0_ID,
+                    "attrs": {
+                        "bridge_port": "Coax",
+                        "link": "coax",
+                        "via": "media_converter",
+                        "phy_rate": 3526,
+                    },
+                },
+                {
+                    "kind": "fdb",
+                    "src": F2_ID,
+                    "dst": A0_ID,
+                    "attrs": {
+                        "bridge_port": "Coax",
+                        "link": "coax",
+                        "via": "media_converter",
+                        "phy_rate": 3482,
+                    },
+                },
+                {
+                    "kind": "lldp",
+                    "src": F1_ID,
+                    "dst": SW_B,
+                    "attrs": {"via": "media_converter"},
+                },
+                {
+                    "kind": "lldp",
+                    "src": F2_ID,
+                    "dst": SW_C,
+                    "attrs": {"via": "media_converter"},
+                },
+                {
+                    "kind": "fdb",
+                    "src": CLIENT_B,
+                    "dst": SW_B,
+                    "attrs": {"bridge_port": "Port2", "port_name": "Port2"},
+                },
+                {
+                    "kind": "fdb",
+                    "src": CLIENT_C,
+                    "dst": SW_C,
+                    "attrs": {"bridge_port": "Port2", "port_name": "Port2"},
+                },
+                {
+                    "kind": "lldp",
+                    "src": SW_B,
+                    "dst": AP_B,
+                    "attrs": {"bridge_port": "Port5", "port_name": "Port5"},
+                },
+                {
+                    "kind": "fdb",
+                    "src": WIFI_B,
+                    "dst": AP_B,
+                    "attrs": {"type": "wifi"},
+                },
+            ]),
+        )
+        for nid in (A0_ID, F1_ID, F2_ID):
+            self.assertTrue(out["graph"]["nodes"][nid]["attrs"]["media_converter"])
+        self.assertEqual(len(out["graph"]["nodes"]), len(snapshot["graph"]["nodes"]))
+
+    def test_no_near_zero_matches_keeps_lines(self):
+        snapshot, inputs = make_fixture(a0_area="area_x", f1_area="area_x")
+        out = media_converter.build_view(snapshot, inputs, True)
+        # No segment: the stored lines stay, but the adapters are still
+        # flagged as media converters (P7: whether or not a segment is drawn).
+        self.assertEqual(
+            edge_keys(out["graph"]["edges"]),
+            edge_keys(snapshot["graph"]["edges"]),
+        )
+        for nid in (A0_ID, F1_ID, F2_ID):
+            self.assertTrue(out["graph"]["nodes"][nid]["attrs"]["media_converter"])
+
+    def test_no_near_two_matches_keeps_lines(self):
+        snapshot, inputs = make_fixture(f1_area="area_a")
+        out = media_converter.build_view(snapshot, inputs, True)
+        self.assertEqual(
+            edge_keys(out["graph"]["edges"]),
+            edge_keys(snapshot["graph"]["edges"]),
+        )
+
+    def test_far_without_area_keeps_that_room(self):
+        snapshot, inputs = make_fixture(f1_area=None)
+        out = media_converter.build_view(snapshot, inputs, True)
+        kinds = edge_keys(out["graph"]["edges"])
+        self.assertIn(
+            edge_key({
+                "kind": "lldp",
+                "src": SW_A,
+                "dst": SW_B,
+                "attrs": {"bridge_port": "Port1", "port_name": "Port1"},
+            }),
+            kinds,
+        )
+        self.assertIn(
+            edge_key({
+                "kind": "lldp",
+                "src": F2_ID,
+                "dst": SW_C,
+                "attrs": {"via": "media_converter"},
+            }),
+            kinds,
+        )
+        self.assertNotIn(
+            edge_key({
+                "kind": "lldp",
+                "src": SW_A,
+                "dst": SW_C,
+                "attrs": {"bridge_port": "Port1", "port_name": "Port1"},
+            }),
+            kinds,
+        )
+
+    def test_two_converters_on_one_switch_contested(self):
+        extra = {
+            "0200000000B9": {
+                "device_id": "dev_f1b",
+                "area_id": "area_b",
+                "domain": "gocoax",
+                "status": make_status(True, True, {"0000A0": 3500}),
+            },
+        }
+        snapshot, inputs = make_fixture(extra_converters=extra)
+        snapshot["graph"]["nodes"]["endpoint:02:00:00:00:00:B9"] = {
+            "kind": "endpoint",
+            "attrs": {
+                "mac": "02:00:00:00:00:B9",
+                "name": "Far One Bee Adapter",
+                "state": "up",
+                "converter_seen_on": [[SW_A, "Port1", 2500]],
+            },
+        }
+        out = media_converter.build_view(snapshot, inputs, True)
+        kinds = edge_keys(out["graph"]["edges"])
+        # Both claim switch_b: neither pairs, the direct line stays.
+        self.assertIn(
+            edge_key({
+                "kind": "lldp",
+                "src": SW_A,
+                "dst": SW_B,
+                "attrs": {"bridge_port": "Port1", "port_name": "Port1"},
+            }),
+            kinds,
+        )
+        # The other room still draws.
+        self.assertIn(
+            edge_key({
+                "kind": "lldp",
+                "src": F2_ID,
+                "dst": SW_C,
+                "attrs": {"via": "media_converter"},
+            }),
+            kinds,
+        )
+
+    def test_converter_with_own_parent_not_member(self):
+        snapshot, inputs = make_fixture()
+        snapshot["graph"]["edges"].append({
+            "kind": "fdb",
+            "src": F1_ID,
+            "dst": SW_A,
+            "attrs": {"bridge_port": "Port9", "port_name": "Port9"},
+        })
+        out = media_converter.build_view(snapshot, inputs, True)
+        kinds = edge_keys(out["graph"]["edges"])
+        self.assertIn(
+            edge_key({
+                "kind": "lldp",
+                "src": SW_A,
+                "dst": SW_B,
+                "attrs": {"bridge_port": "Port1", "port_name": "Port1"},
+            }),
+            kinds,
+        )
+        self.assertIn(
+            edge_key({
+                "kind": "lldp",
+                "src": F2_ID,
+                "dst": SW_C,
+                "attrs": {"via": "media_converter"},
+            }),
+            kinds,
+        )
+
+    def test_near_without_speed_omits_speed(self):
+        snapshot, inputs = make_fixture(seen_on_speed=None)
+        out = media_converter.build_view(snapshot, inputs, True)
+        near = [
+            e for e in out["graph"]["edges"]
+            if e.get("src") == A0_ID and e.get("dst") == SW_A
+        ]
+        self.assertEqual(len(near), 1)
+        self.assertNotIn("speed", near[0]["attrs"])
+
+    def test_phy_rate_falls_back_to_far_tx(self):
+        snapshot, inputs = make_fixture(a0_status=make_status(True, True, {}))
+        out = media_converter.build_view(snapshot, inputs, True)
+        coax = [
+            e for e in out["graph"]["edges"]
+            if e.get("src") == F1_ID and e.get("dst") == A0_ID
+        ]
+        self.assertEqual(coax[0]["attrs"].get("phy_rate"), 3526)
+
+    def test_phy_rate_omitted_when_unknown(self):
+        snapshot, inputs = make_fixture(
+            a0_status=make_status(True, True, {}),
+            f1_status=make_status(True, True, {}),
+        )
+        out = media_converter.build_view(snapshot, inputs, True)
+        coax = [
+            e for e in out["graph"]["edges"]
+            if e.get("src") == F1_ID and e.get("dst") == A0_ID
+        ]
+        self.assertNotIn("phy_rate", coax[0]["attrs"])
+
+    def test_disabled_returns_input_unchanged(self):
+        snapshot, inputs = make_fixture()
+        before = copy.deepcopy(snapshot)
+        out = media_converter.build_view(snapshot, inputs, False)
+        self.assertIs(out, snapshot)
+        self.assertEqual(snapshot, before)
+        for node in out["graph"]["nodes"].values():
+            self.assertNotIn("media_converter", node.get("attrs", {}))
+
+    def test_input_not_mutated(self):
+        snapshot, inputs = make_fixture(live_b=False, live_c=False)
+        before_snapshot = copy.deepcopy(snapshot)
+        before_inputs = copy.deepcopy(inputs)
+        media_converter.build_view(snapshot, inputs, True)
+        self.assertEqual(snapshot, before_snapshot)
+        self.assertEqual(inputs, before_inputs)
+
+
+def down_nodes(out):
+    return {
+        nid
+        for nid, node in out["graph"]["nodes"].items()
+        if node.get("attrs", {}).get("state") == "down"
+    }
+
+
+def path_down_edges(out):
+    return {
+        (e.get("src"), e.get("dst"))
+        for e in out["graph"]["edges"]
+        if (e.get("attrs", {}) or {}).get("path_down")
+    }
+
+
+def notes(out):
+    return {
+        nid: node.get("attrs", {}).get("path_note")
+        for nid, node in out["graph"]["nodes"].items()
+        if node.get("attrs", {}).get("path_note")
+    }
+
+
+class TestOutageTable(unittest.TestCase):
+    def test_row01_normal(self):
+        snapshot, inputs = make_fixture()
+        out = media_converter.build_view(snapshot, inputs, True)
+        self.assertEqual(down_nodes(out), set())
+        self.assertEqual(path_down_edges(out), set())
+        self.assertEqual(notes(out), {})
+
+    def test_row02_unreadable_everywhere_lldp_live(self):
+        snapshot, inputs = make_fixture(
+            a0_status=DARK, f1_status=DARK, f2_status=DARK
+        )
+        out = media_converter.build_view(snapshot, inputs, True)
+        self.assertEqual(down_nodes(out), set())
+        self.assertEqual(path_down_edges(out), set())
+        self.assertEqual(
+            notes(out),
+            {
+                A0_ID: "status not readable",
+                F1_ID: "status not readable",
+                F2_ID: "status not readable",
+            },
+        )
+        self.assertEqual(
+            {nid for nid, n in out["graph"]["nodes"].items()
+             if n["attrs"].get("state") == "up"},
+            set(out["graph"]["nodes"]),
+        )
+
+    def test_row03_loft_adapter_dead(self):
+        snapshot, inputs = make_fixture(
+            live_b=False,
+            live_c=False,
+            a0_status=DARK,
+            f1_status=DARK,
+            f2_status=DARK,
+        )
+        out = media_converter.build_view(snapshot, inputs, True)
+        self.assertEqual(
+            down_nodes(out),
+            {A0_ID, SW_B, SW_C, AP_B, CLIENT_B, CLIENT_C, WIFI_B},
+        )
+        self.assertEqual(
+            path_down_edges(out),
+            {
+                (A0_ID, SW_A),
+                (F1_ID, A0_ID),
+                (F2_ID, A0_ID),
+                (F1_ID, SW_B),
+                (F2_ID, SW_C),
+            },
+        )
+        self.assertEqual(out["graph"]["nodes"][A0_ID]["attrs"].get("path_note"), None)
+        for nid in (SW_B, SW_C, AP_B, CLIENT_B, CLIENT_C, WIFI_B):
+            self.assertEqual(
+                out["graph"]["nodes"][nid]["attrs"].get("path_note"),
+                "offline: behind Near Adapter",
+            )
+
+    def test_row04_far_adapter_dead(self):
+        snapshot, inputs = make_fixture(
+            live_b=False,
+            a0_status=make_status(True, True, {"0000C2": 3482}),
+            f1_status=DARK,
+        )
+        out = media_converter.build_view(snapshot, inputs, True)
+        self.assertEqual(down_nodes(out), {F1_ID, SW_B, AP_B, CLIENT_B, WIFI_B})
+        self.assertEqual(
+            path_down_edges(out), {(F1_ID, A0_ID), (F1_ID, SW_B)}
+        )
+        for nid in (SW_B, AP_B, CLIENT_B, WIFI_B):
+            self.assertEqual(
+                out["graph"]["nodes"][nid]["attrs"].get("path_note"),
+                "offline: behind Far One Adapter",
+            )
+
+    def test_row05_far_dead_while_unreadable(self):
+        snapshot, inputs = make_fixture(
+            live_b=False, a0_status=DARK, f1_status=DARK, f2_status=DARK
+        )
+        out = media_converter.build_view(snapshot, inputs, True)
+        self.assertEqual(down_nodes(out), {F1_ID, SW_B, AP_B, CLIENT_B, WIFI_B})
+        self.assertEqual(
+            path_down_edges(out), {(F1_ID, A0_ID), (F1_ID, SW_B)}
+        )
+
+    def test_row06_switch_off_adapter_fine(self):
+        snapshot, inputs = make_fixture(
+            live_b=False, switch_b_state="down"
+        )
+        out = media_converter.build_view(snapshot, inputs, True)
+        self.assertEqual(down_nodes(out), {SW_B})
+        self.assertEqual(path_down_edges(out), set())
+        self.assertEqual(notes(out), {})
+
+    def test_row07_single_unreadable_working(self):
+        snapshot, inputs = make_fixture(f1_status=DARK)
+        out = media_converter.build_view(snapshot, inputs, True)
+        self.assertEqual(down_nodes(out), set())
+        self.assertEqual(path_down_edges(out), set())
+        self.assertEqual(notes(out), {F1_ID: "status not readable"})
+
+    def test_row08_walk_failed(self):
+        snapshot, inputs = make_fixture(
+            live_b=False,
+            lldp_ok=[],
+            a0_status=DARK,
+            f1_status=DARK,
+            f2_status=DARK,
+        )
+        out = media_converter.build_view(snapshot, inputs, True)
+        # Path drawn, but no outage is shown when the walk failed.
+        self.assertEqual(down_nodes(out), set())
+        self.assertEqual(path_down_edges(out), set())
+        self.assertEqual(notes(out), {})
+        self.assertIn(
+            edge_key({
+                "kind": "lldp",
+                "src": F1_ID,
+                "dst": SW_B,
+                "attrs": {"via": "media_converter"},
+            }),
+            edge_keys(out["graph"]["edges"]),
+        )
+
+    def test_row09_single_poll_flap(self):
+        snapshot, inputs = make_fixture(a0_status=DARK)
+        out = media_converter.build_view(snapshot, inputs, True)
+        self.assertEqual(down_nodes(out), set())
+        self.assertEqual(path_down_edges(out), set())
+        self.assertEqual(notes(out), {A0_ID: "status not readable"})
+
+    def test_row10_lost_advert_ttl(self):
+        snapshot, inputs = make_fixture()
+        out = media_converter.build_view(snapshot, inputs, True)
+        self.assertEqual(down_nodes(out), set())
+        self.assertEqual(path_down_edges(out), set())
+        self.assertEqual(notes(out), {})
+
+    def test_row11_coax_cut_at_loft(self):
+        snapshot, inputs = make_fixture(
+            live_b=False,
+            live_c=False,
+            a0_status=make_status(True, False, {}),
+            f1_status=DARK,
+            f2_status=DARK,
+        )
+        out = media_converter.build_view(snapshot, inputs, True)
+        self.assertEqual(
+            down_nodes(out), {SW_B, SW_C, AP_B, CLIENT_B, CLIENT_C, WIFI_B}
+        )
+        self.assertEqual(
+            out["graph"]["nodes"][A0_ID]["attrs"].get("state"), "up"
+        )
+        self.assertEqual(
+            out["graph"]["nodes"][A0_ID]["attrs"].get("path_note"),
+            "coax link down",
+        )
+        # A readable cause leaves its own uplink line unmarked.
+        self.assertEqual(
+            path_down_edges(out),
+            {
+                (F1_ID, A0_ID),
+                (F2_ID, A0_ID),
+                (F1_ID, SW_B),
+                (F2_ID, SW_C),
+            },
+        )
+
+    def test_row12_both_switches_off_adapters_fine(self):
+        snapshot, inputs = make_fixture(
+            live_b=False,
+            live_c=False,
+            switch_b_state="down",
+            switch_c_state="down",
+        )
+        out = media_converter.build_view(snapshot, inputs, True)
+        self.assertEqual(down_nodes(out), {SW_B, SW_C})
+        self.assertEqual(path_down_edges(out), set())
+        self.assertEqual(notes(out), {})
+
+    def test_row13_recovery(self):
+        dead_snapshot, dead_inputs = make_fixture(
+            live_b=False,
+            live_c=False,
+            a0_status=DARK,
+            f1_status=DARK,
+            f2_status=DARK,
+        )
+        dead_before = copy.deepcopy(dead_snapshot)
+        out_dead = media_converter.build_view(dead_snapshot, dead_inputs, True)
+        self.assertNotEqual(down_nodes(out_dead), set())
+        self.assertEqual(dead_snapshot, dead_before)
+        live_snapshot, live_inputs = make_fixture()
+        out_live = media_converter.build_view(live_snapshot, live_inputs, True)
+        self.assertEqual(down_nodes(out_live), set())
+        self.assertEqual(path_down_edges(out_live), set())
+        self.assertEqual(notes(out_live), {})
+
+    def test_row14_no_pair_draws_nothing(self):
+        snapshot, inputs = make_fixture(f1_area=None, f2_area=None)
+        out = media_converter.build_view(snapshot, inputs, True)
+        self.assertEqual(
+            edge_keys(out["graph"]["edges"]),
+            edge_keys(snapshot["graph"]["edges"]),
+        )
+        self.assertEqual(down_nodes(out), set())
+        self.assertEqual(notes(out), {})
+
+    def test_row15_adapter_removed_from_store(self):
+        snapshot, inputs = make_fixture()
+        del snapshot["graph"]["nodes"][F1_ID]
+        del inputs["converters"][F1N]
+        out = media_converter.build_view(snapshot, inputs, True)
+        kinds = edge_keys(out["graph"]["edges"])
+        self.assertIn(
+            edge_key({
+                "kind": "lldp",
+                "src": SW_A,
+                "dst": SW_B,
+                "attrs": {"bridge_port": "Port1", "port_name": "Port1"},
+            }),
+            kinds,
+        )
+        self.assertIn(
+            edge_key({
+                "kind": "lldp",
+                "src": F2_ID,
+                "dst": SW_C,
+                "attrs": {"via": "media_converter"},
+            }),
+            kinds,
+        )
+
+    def test_row15_near_removed_from_store(self):
+        snapshot, inputs = make_fixture()
+        del snapshot["graph"]["nodes"][A0_ID]
+        del inputs["converters"][A0N]
+        out = media_converter.build_view(snapshot, inputs, True)
+        self.assertEqual(
+            edge_keys(out["graph"]["edges"]),
+            edge_keys(snapshot["graph"]["edges"]),
+        )
+
+    def test_row15_switch_removed_from_store(self):
+        snapshot, inputs = make_fixture()
+        del snapshot["graph"]["nodes"][SW_B]
+        del inputs["switch_areas"][SW_B]
+        out = media_converter.build_view(snapshot, inputs, True)
+        kinds = edge_keys(out["graph"]["edges"])
+        self.assertIn(
+            edge_key({
+                "kind": "lldp",
+                "src": SW_A,
+                "dst": SW_B,
+                "attrs": {"bridge_port": "Port1", "port_name": "Port1"},
+            }),
+            kinds,
+        )
+        self.assertIn(
+            edge_key({
+                "kind": "lldp",
+                "src": F2_ID,
+                "dst": SW_C,
+                "attrs": {"via": "media_converter"},
+            }),
+            kinds,
+        )
+
+    def test_descendants_below_cut_room_go_down(self):
+        snapshot, inputs = make_fixture(
+            live_b=False,
+            a0_status=make_status(True, True, {"0000C2": 3482}),
+            f1_status=DARK,
+        )
+        out = media_converter.build_view(snapshot, inputs, True)
+        for nid in (AP_B, WIFI_B, CLIENT_B):
+            self.assertEqual(
+                out["graph"]["nodes"][nid]["attrs"].get("state"), "down"
+            )
+        for nid in (CLIENT_C,):
+            self.assertEqual(out["graph"]["nodes"][nid]["attrs"].get("state"), "up")
+            self.assertNotIn("path_note", out["graph"]["nodes"][nid]["attrs"])
+
+
+class TestReadGocoaxStatus(unittest.TestCase):
+    def _entries(self):
+        return [
+            _FakeEntry(
+                "sensor.conv_link_status", "dev_a0", "gocoax",
+                "aa1122334455_link_status",
+            ),
+            _FakeEntry(
+                "sensor.conv_phy_tx_b1", "dev_a0", "gocoax",
+                "aa1122334455_phy_tx_0000B1",
+            ),
+            _FakeEntry(
+                "sensor.conv_phy_tx_c2", "dev_a0", "gocoax",
+                "aa1122334455_phy_tx_0000C2",
+            ),
+            _FakeEntry(
+                "sensor.conv_other", "dev_a0", "other",
+                "aa1122334455_phy_tx_0000D4",
+            ),
+        ]
+
+    def test_link_on_with_numeric_peers(self):
+        states = [
+            _FakeState("sensor.conv_link_status", "on"),
+            _FakeState("sensor.conv_phy_tx_b1", "3526"),
+            _FakeState("sensor.conv_phy_tx_c2", "3482"),
+            _FakeState("sensor.conv_other", "9"),
+        ]
+        status = media_converter.read_gocoax_status(states, self._entries())
+        self.assertTrue(status["readable"])
+        self.assertTrue(status["link"])
+        self.assertEqual(
+            status["peer_rates"], {"0000B1": 3526, "0000C2": 3482}
+        )
+        self.assertEqual(status["peers"], {"0000B1", "0000C2"})
+
+    def test_link_off_is_readable_without_link(self):
+        states = [_FakeState("sensor.conv_link_status", "off")]
+        status = media_converter.read_gocoax_status(states, self._entries())
+        self.assertTrue(status["readable"])
+        self.assertFalse(status["link"])
+        self.assertEqual(status["peers"], set())
+
+    def test_unavailable_link_is_not_readable(self):
+        states = [
+            _FakeState("sensor.conv_link_status", "unavailable"),
+            _FakeState("sensor.conv_phy_tx_b1", "3526"),
+        ]
+        status = media_converter.read_gocoax_status(states, self._entries())
+        self.assertFalse(status["readable"])
+        self.assertFalse(status["link"])
+
+    def test_missing_link_entity_is_not_readable(self):
+        states = [_FakeState("sensor.conv_phy_tx_b1", "3526")]
+        entries = [e for e in self._entries() if "link_status" not in e.entity_id]
+        status = media_converter.read_gocoax_status(states, entries)
+        self.assertFalse(status["readable"])
+
+    def test_unavailable_phy_sensor_skipped(self):
+        states = [
+            _FakeState("sensor.conv_link_status", "on"),
+            _FakeState("sensor.conv_phy_tx_b1", "unavailable"),
+            _FakeState("sensor.conv_phy_tx_c2", "unknown"),
+        ]
+        status = media_converter.read_gocoax_status(states, self._entries())
+        self.assertTrue(status["readable"])
+        self.assertEqual(status["peers"], set())
+
+    def test_shared_suffix_ignored(self):
+        states = [
+            _FakeState("sensor.conv_link_status", "on"),
+            _FakeState("sensor.conv_phy_tx_b1", "3526"),
+            _FakeState("sensor.conv_phy_tx_c2", "3482"),
+        ]
+        status = media_converter.read_gocoax_status(
+            states, self._entries(), ignore_suffixes={"0000b1"}
+        )
+        self.assertEqual(status["peers"], {"0000C2"})
+
+
+class _FakeEntityRegistry:
+    def __init__(self, entities):
+        self.entities = list(entities)
+
+    def async_entries_for_device(self, device_id, include_disabled_entities=False):
+        return [e for e in self.entities if e.device_id == device_id]
+
+
+class TestCollectInputs(unittest.TestCase):
+    def _registries(self):
+        dev_reg = SimpleNamespace(devices=[
+            _FakeDevice(
+                "dev_a0", "Near Adapter",
+                {("mac", "02:00:00:00:00:a0")},
+                {("gocoax", "aa1122334455")},
+                area_id="area_a",
+            ),
+            _FakeDevice(
+                "owner_dev", "switch_b",
+                {("mac", "02:00:00:00:00:20")},
+                set(),
+                area_id="area_x",
+            ),
+            _FakeDevice(
+                "ssm_dev", "switch_b",
+                set(),
+                {("snmp_switch_manager", "10.0.0.9")},
+                area_id="area_b",
+            ),
+            _FakeDevice(
+                "plain_dev", "Plain",
+                {("mac", "02:00:00:00:00:99")},
+                {("other_domain", "zz")},
+                area_id="area_b",
+            ),
+        ])
+        ent_reg = _FakeEntityRegistry([
+            _FakeEntry(
+                "sensor.near_link_status", "dev_a0", "gocoax",
+                "aa1122334455_link_status",
+            ),
+        ])
+        return dev_reg, ent_reg
+
+    def test_detection_and_status(self):
+        dev_reg, ent_reg = self._registries()
+        hass = SimpleNamespace(
+            states=SimpleNamespace(
+                async_all=lambda: [
+                    _FakeState("sensor.near_link_status", "on"),
+                ]
+            )
+        )
+        snapshot = {"graph": {"nodes": {}, "edges": []}}
+        inputs = media_converter.collect_inputs(hass, dev_reg, ent_reg, snapshot)
+        # gocoax + mac connection detected; other domain or non-mac ignored.
+        self.assertEqual(set(inputs["converters"]), {A0N})
+        info = inputs["converters"][A0N]
+        self.assertEqual(info["area_id"], "area_a")
+        self.assertTrue(info["status"]["readable"])
+        self.assertTrue(info["status"]["link"])
+
+    def test_switch_areas_union(self):
+        dev_reg, ent_reg = self._registries()
+        hass = SimpleNamespace(
+            states=SimpleNamespace(async_all=lambda: [])
+        )
+        snapshot = {
+            "graph": {
+                "nodes": {
+                    SW_B: {
+                        "kind": "device",
+                        "attrs": {
+                            "name": "switch_b",
+                            "device_id": "owner_dev",
+                            "mac": "02:00:00:00:00:20",
+                        },
+                    },
+                },
+                "edges": [],
+            }
+        }
+        inputs = media_converter.collect_inputs(hass, dev_reg, ent_reg, snapshot)
+        # device_id area, SSM-name device area and mac-connection area unite,
+        # even though device_id points elsewhere.
+        self.assertEqual(inputs["switch_areas"][SW_B], {"area_x", "area_b"})
+
+    def test_domain_without_reader_gets_lldp_only(self):
+        dev_reg, ent_reg = self._registries()
+        hass = SimpleNamespace(
+            states=SimpleNamespace(async_all=lambda: [])
+        )
+        snapshot = {"graph": {"nodes": {}, "edges": []}}
+        with mock.patch.dict(media_converter.CONVERTER_STATUS_READERS, {}):
+            inputs = media_converter.collect_inputs(hass, dev_reg, ent_reg, snapshot)
+        self.assertEqual(
+            inputs["converters"][A0N]["status"],
+            {"readable": False, "link": False, "peers": set(), "peer_rates": {}},
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
