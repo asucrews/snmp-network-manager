@@ -874,8 +874,12 @@ class SnmpNetworkManagerCard extends HTMLElement {
       const numChildren = children.length;
       const clusterRadius = twoRows ? Math.max(65, (14 * numChildren) / (4 * Math.PI))
         : Math.min(65 + numChildren * 2.5, 120);
+      // An odd count in two rows would put the last and first dots side by side in
+      // one row, so lay out one extra slot and leave it empty; even counts and the
+      // one-row circle keep their exact positions.
+      const slots = (twoRows && numChildren % 2 === 1) ? numChildren + 1 : numChildren;
       children.forEach((childId, idx) => {
-        const angle = (2 * Math.PI * idx) / numChildren;
+        const angle = (2 * Math.PI * idx) / slots;
         const rr = clusterRadius + (twoRows && idx % 2 ? 14 : 0);
         const childNode = { ...newNodes[childId], id: childId };
         childNode.x = node.x + rr * Math.cos(angle);
