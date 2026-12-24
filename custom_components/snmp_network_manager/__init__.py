@@ -16,6 +16,7 @@ import voluptuous as vol
 
 from .const import DOMAIN
 from .frontend import async_register_frontend
+from .media_converter import build_view, collect_inputs
 from .topology import (
     TopologyEngine,
     resolve_device_state,
@@ -159,6 +160,27 @@ async def websocket_get_topology(
                                 
         except Exception as enrich_err:
             _LOGGER.error("[SNMP Network Map] Failed to enrich topology snapshot: %s", enrich_err)
+
+        # Media converter path view (output only; the stored data stays truth).
+        try:
+            view_dev_reg = dr.async_get(hass)
+            view_ent_reg = er.async_get(hass)
+            view_entry = (
+                hass.config_entries.async_get_entry(engine.entry_id)
+                if engine.entry_id
+                else None
+            )
+            view_options = view_entry.options if view_entry else {}
+            view_enabled = view_options.get("draw_media_converter_paths", True)
+            view_inputs = collect_inputs(
+                hass, view_dev_reg, view_ent_reg, snapshot
+            )
+            snapshot = build_view(snapshot, view_inputs, view_enabled)
+        except Exception as view_err:
+            _LOGGER.error(
+                "[SNMP Network Map] Failed to build media converter view: %s",
+                view_err,
+            )
 
         _LOGGER.info("[SNMP Network Map] Sending result snapshot to WebSocket connection")
         connection.send_result(msg["id"], snapshot)

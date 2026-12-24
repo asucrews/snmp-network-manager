@@ -45,6 +45,7 @@ class SnmpNetworkManagerOptionsFlowHandler(config_entries.OptionsFlow):
         exclude_macs = options.get("exclude_macs", "")
         exclude_ips = options.get("exclude_ips", "")
         exclude_names = options.get("exclude_names", "")
+        draw_media_converter_paths = options.get("draw_media_converter_paths", True)
 
         schema = vol.Schema({
             vol.Required("scan_interval", default=scan_interval): vol.Coerce(int),
@@ -53,6 +54,7 @@ class SnmpNetworkManagerOptionsFlowHandler(config_entries.OptionsFlow):
             vol.Optional("exclude_macs", default=exclude_macs): str,
             vol.Optional("exclude_ips", default=exclude_ips): str,
             vol.Optional("exclude_names", default=exclude_names): str,
+            vol.Required("draw_media_converter_paths", default=draw_media_converter_paths): bool,
         })
 
         return self.async_show_form(

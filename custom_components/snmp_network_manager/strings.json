@@ -24,7 +24,8 @@
           "history_days": "State History Retention (days)",
           "exclude_macs": "Excluded MAC Addresses (comma-separated)",
           "exclude_ips": "Excluded IP Addresses / Ranges (comma-separated)",
-          "exclude_names": "Excluded Names (comma-separated, partial matches)"
+          "exclude_names": "Excluded Names (comma-separated, partial matches)",
+          "draw_media_converter_paths": "Draw media converter paths (matched by device area)"
         }
       }
     }

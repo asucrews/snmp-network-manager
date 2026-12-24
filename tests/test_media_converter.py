@@ -1,6 +1,8 @@
+import asyncio
 import copy
 import os
 import sys
+import types
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -8,15 +10,116 @@ from unittest import mock
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 media_converter = None
+pkg = None
+config_flow_mod = None
+
+
+def _ensure_ha_stubs() -> None:
+    if "homeassistant" in sys.modules:
+        return
+
+    mock_vol = mock.MagicMock()
+    mock_vol.Required = lambda x, **kwargs: x
+    mock_vol.Optional = lambda x, **kwargs: x
+    mock_vol.Any = lambda *x, **kwargs: mock.MagicMock()
+    mock_vol.Coerce = lambda x: x
+    sys.modules.setdefault("voluptuous", mock_vol)
+
+    ha = types.ModuleType("homeassistant")
+    ha_core = types.ModuleType("homeassistant.core")
+    ha_core.HomeAssistant = mock.MagicMock
+    ha_core.callback = lambda f: f
+
+    ha_components = types.ModuleType("homeassistant.components")
+    ha_components.__path__ = []
+    ha_components_ws = types.ModuleType("homeassistant.components.websocket_api")
+    ha_components_ws.websocket_command = lambda schema: lambda f: f
+    ha_components_ws.require_admin = lambda f: f
+    ha_components_ws.async_response = lambda f: f
+    ha_components_ws.ActiveConnection = mock.MagicMock
+    ha_components.websocket_api = ha_components_ws
+
+    ha_components_http = types.ModuleType("homeassistant.components.http")
+    ha_components_http.StaticPathConfig = mock.MagicMock
+    ha_components.http = ha_components_http
+
+    ha_components_dt = types.ModuleType("homeassistant.components.device_tracker")
+    ha_components_dt.SourceType = mock.MagicMock()
+    ha_components_dt.TrackerEntity = object
+    ha_components_dt.ScannerEntity = object
+
+    ha_config_entries = types.ModuleType("homeassistant.config_entries")
+    ha_config_entries.ConfigEntry = mock.MagicMock
+
+    mock_cv = mock.MagicMock()
+    mock_cv.config_entry_only_config_schema = lambda domain: mock.MagicMock()
+
+    ha_helpers = types.ModuleType("homeassistant.helpers")
+    ha_helpers.__path__ = []
+    ha_helpers.device_registry = mock.MagicMock()
+    ha_helpers.entity_registry = mock.MagicMock()
+    ha_helpers.storage = mock.MagicMock()
+    ha_helpers.config_validation = mock_cv
+
+    ha_helpers_dr = types.ModuleType("homeassistant.helpers.device_registry")
+    ha_helpers_er = types.ModuleType("homeassistant.helpers.entity_registry")
+    ha_helpers_storage = types.ModuleType("homeassistant.helpers.storage")
+    ha_helpers_storage.Store = mock.MagicMock
+    ha_helpers_cv = mock_cv
+    ha_helpers_dispatcher = types.ModuleType("homeassistant.helpers.dispatcher")
+    ha_helpers_dispatcher.async_dispatcher_connect = mock.MagicMock()
+    ha_helpers_ep = types.ModuleType("homeassistant.helpers.entity_platform")
+    ha_helpers_ep.AddEntitiesCallback = mock.MagicMock
+
+    sys.modules["homeassistant"] = ha
+    sys.modules["homeassistant.core"] = ha_core
+    sys.modules["homeassistant.components"] = ha_components
+    sys.modules["homeassistant.components.websocket_api"] = ha_components_ws
+    sys.modules["homeassistant.components.http"] = ha_components_http
+    sys.modules["homeassistant.components.device_tracker"] = ha_components_dt
+    sys.modules["homeassistant.config_entries"] = ha_config_entries
+    sys.modules["homeassistant.helpers"] = ha_helpers
+    sys.modules["homeassistant.helpers.device_registry"] = ha_helpers_dr
+    sys.modules["homeassistant.helpers.entity_registry"] = ha_helpers_er
+    sys.modules["homeassistant.helpers.storage"] = ha_helpers_storage
+    sys.modules["homeassistant.helpers.config_validation"] = ha_helpers_cv
+    sys.modules["homeassistant.helpers.dispatcher"] = ha_helpers_dispatcher
+    sys.modules["homeassistant.helpers.entity_platform"] = ha_helpers_ep
 
 
 def setUpModule():
-    global media_converter
+    global media_converter, pkg, config_flow_mod
+    _ensure_ha_stubs()
+    ha_config_entries = sys.modules["homeassistant.config_entries"]
+    if getattr(ha_config_entries, "ConfigFlow", None) is None:
+        class _StubConfigFlow:
+            def __init_subclass__(cls, **kwargs):
+                super().__init_subclass__()
+
+        class _StubOptionsFlow:
+            def async_show_form(self, **kwargs):
+                return ("form", kwargs)
+
+            def async_create_entry(self, **kwargs):
+                return ("entry", kwargs)
+
+        ha_config_entries.ConfigFlow = _StubConfigFlow
+        ha_config_entries.OptionsFlow = _StubOptionsFlow
     from custom_components.snmp_network_manager import (
         media_converter as _media_converter,
     )
 
     media_converter = _media_converter
+    frontend_key = "custom_components.snmp_network_manager.frontend"
+    if frontend_key not in sys.modules:
+        frontend_stub = types.ModuleType(frontend_key)
+        frontend_stub.async_register_frontend = mock.MagicMock()
+        sys.modules[frontend_key] = frontend_stub
+    import custom_components.snmp_network_manager as _pkg
+    from custom_components.snmp_network_manager import config_flow as _cf
+
+    pkg = _pkg
+    config_flow_mod = _cf
 
 
 A0_MAC = "02:00:00:00:00:A0"
@@ -982,6 +1085,146 @@ class TestCollectInputs(unittest.TestCase):
             inputs["converters"][A0N]["status"],
             {"readable": False, "link": False, "peers": set(), "peer_rates": {}},
         )
+
+
+class _FakeVol:
+    def __init__(self):
+        self.required = []
+        self.optional = []
+
+    def Required(self, key, **kwargs):
+        self.required.append((key, kwargs))
+        return key
+
+    def Optional(self, key, **kwargs):
+        self.optional.append((key, kwargs))
+        return key
+
+    def Coerce(self, value):
+        return value
+
+    def Schema(self, schema):
+        return schema
+
+
+class TestOptionsFlow(unittest.TestCase):
+    def test_converter_checkbox_default_on(self):
+        fake_vol = _FakeVol()
+        handler = config_flow_mod.SnmpNetworkManagerOptionsFlowHandler(
+            SimpleNamespace(options={})
+        )
+        with mock.patch.object(config_flow_mod, "vol", fake_vol):
+            asyncio.run(handler.async_step_init(None))
+        self.assertIn(
+            ("draw_media_converter_paths", {"default": True}),
+            fake_vol.required,
+        )
+
+    def test_existing_option_still_present(self):
+        fake_vol = _FakeVol()
+        handler = config_flow_mod.SnmpNetworkManagerOptionsFlowHandler(
+            SimpleNamespace(options={})
+        )
+        with mock.patch.object(config_flow_mod, "vol", fake_vol):
+            asyncio.run(handler.async_step_init(None))
+        self.assertIn(("scan_interval", {"default": 60}), fake_vol.required)
+
+
+class TestViewWiring(unittest.TestCase):
+    def _run_handler(self, options, snapshot, devices):
+        engine = pkg.TopologyEngine.__new__(pkg.TopologyEngine)
+        engine.entry_id = "entry1"
+        engine.get_last_snapshot = mock.AsyncMock(return_value=snapshot)
+        engine.store = SimpleNamespace(
+            async_load=mock.AsyncMock(return_value={})
+        )
+        hass = SimpleNamespace(
+            data={pkg.DOMAIN: {"entry1": engine}},
+            config_entries=SimpleNamespace(
+                async_get_entry=lambda eid: SimpleNamespace(
+                    options=dict(options)
+                )
+            ),
+            states=SimpleNamespace(
+                async_all=lambda: [],
+                get=lambda eid: None,
+            ),
+        )
+        sent = {}
+        connection = SimpleNamespace(
+            send_result=lambda mid, result: sent.update({"ok": (mid, result)}),
+            send_error=lambda *args: sent.update({"err": args}),
+        )
+        msg = {"id": 7, "type": "snmp_network_manager/get_topology"}
+        with (
+            mock.patch.object(
+                pkg.dr, "async_get", return_value=SimpleNamespace(devices=list(devices))
+            ),
+            mock.patch.object(
+                pkg.er, "async_get", return_value=SimpleNamespace(entities=[])
+            ),
+            mock.patch.object(
+                pkg, "find_correlated_device", return_value=None
+            ),
+        ):
+            asyncio.run(pkg.websocket_get_topology(hass, connection, msg))
+        return sent
+
+    def test_option_off_returns_input_unchanged(self):
+        snapshot, _inputs = make_fixture()
+        before = copy.deepcopy(snapshot)
+        devices = [
+            _FakeDevice(
+                "dev_a0",
+                "Near Adapter",
+                {("mac", "02:00:00:00:00:a0")},
+                {("gocoax", "aa1122334455")},
+            ),
+        ]
+        with mock.patch.object(
+            pkg, "build_view", wraps=pkg.build_view
+        ) as view_mock:
+            sent = self._run_handler(
+                {"draw_media_converter_paths": False}, snapshot, devices
+            )
+        self.assertIn("ok", sent)
+        self.assertEqual(sent["ok"][1], before)
+        view_mock.assert_called_once()
+        _snap_arg, _inputs_arg, enabled = view_mock.call_args[0]
+        self.assertFalse(enabled)
+        for node in sent["ok"][1]["graph"]["nodes"].values():
+            self.assertNotIn("media_converter", node.get("attrs", {}))
+
+    def test_option_on_default_flags_converters(self):
+        snapshot, _inputs = make_fixture()
+        devices = [
+            _FakeDevice(
+                "dev_a0",
+                "Near Adapter",
+                {("mac", "02:00:00:00:00:a0")},
+                {("gocoax", "aa1122334455")},
+            ),
+        ]
+        with mock.patch.object(
+            pkg, "build_view", wraps=pkg.build_view
+        ) as view_mock:
+            sent = self._run_handler({}, snapshot, devices)
+        self.assertIn("ok", sent)
+        view_mock.assert_called_once()
+        _snap_arg, _inputs_arg, enabled = view_mock.call_args[0]
+        self.assertTrue(enabled)
+        out_nodes = sent["ok"][1]["graph"]["nodes"]
+        self.assertTrue(out_nodes[A0_ID]["attrs"].get("media_converter"))
+
+    def test_view_error_still_sends_snapshot(self):
+        snapshot, _inputs = make_fixture()
+        before = copy.deepcopy(snapshot)
+        with mock.patch.object(
+            pkg, "build_view", side_effect=RuntimeError("boom")
+        ):
+            sent = self._run_handler({}, snapshot, [])
+        self.assertIn("ok", sent)
+        self.assertEqual(sent["ok"][1], before)
 
 
 if __name__ == "__main__":
