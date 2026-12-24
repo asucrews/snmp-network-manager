@@ -1459,6 +1459,16 @@ def apply_switch_upstream_edges(
             for e in edges
         )
         if has_snmp_lldp:
+            # SNMP/LLDP is the parent of record: a stored fallback edge from an
+            # earlier poll has no business here, live or historical.
+            edges = [
+                e
+                for e in edges
+                if not (
+                    e.get("dst") == switch_nid
+                    and (e.get("attrs") or {}).get("via") == "ha_switch_status"
+                )
+            ]
             continue
 
         parent_nid = find_uplink_parent_node(

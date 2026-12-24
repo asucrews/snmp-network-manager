@@ -758,6 +758,180 @@ class TestSwitchUpstreamEdges(unittest.TestCase):
             hist_lldp,
         )
 
+    def test_lldp_parent_drops_stale_live_via_edge(self):
+        conn_mac = topology_mod.dr.CONNECTION_NETWORK_MAC
+        switch_nid = "device:Switch-1"
+        merged_nodes = {
+            "device:Core-Router": {
+                "kind": "device",
+                "attrs": {"name": "Core-Router", "mac": "02:00:00:00:00:01"},
+            },
+            switch_nid: {
+                "kind": "device",
+                "attrs": {
+                    "name": "Switch-1",
+                    "mac": "02:00:00:00:00:10",
+                    "device_id": "sw_dev_1",
+                },
+            },
+        }
+        dev_reg = _FakeDeviceRegistry([
+            _FakeDevice("sw_dev_1", "Switch-1", {(conn_mac, "02:00:00:00:00:10")}),
+        ])
+        ent_reg = _FakeEntityRegistry([
+            _FakeEntityEntry("binary_sensor.switch_1_status", "sw_dev_1"),
+        ])
+        states = [
+            _FakeState(
+                "binary_sensor.switch_1_status",
+                "on",
+                {
+                    "upstream_type": "box",
+                    "upstream_mac": "02:00:00:00:00:01",
+                    "upstream_port": "eth3",
+                    "uplink_port": 1,
+                },
+            )
+        ]
+        live_lldp = {
+            "kind": "lldp",
+            "src": "device:Agg-Switch",
+            "dst": switch_nid,
+            "attrs": {"bridge_port": "Port1"},
+        }
+        stale_via = {
+            "kind": "lldp",
+            "src": "device:Old-Parent",
+            "dst": switch_nid,
+            "attrs": {
+                "type": "ethernet",
+                "bridge_port": "eth3",
+                "port_name": "eth3",
+                "via": "ha_switch_status",
+            },
+        }
+        self.assertEqual(
+            topology_mod.apply_switch_upstream_edges(
+                merged_nodes, [live_lldp, stale_via], states, dev_reg, ent_reg
+            ),
+            [live_lldp],
+        )
+
+    def test_historical_lldp_parent_drops_stale_historical_via_edge(self):
+        conn_mac = topology_mod.dr.CONNECTION_NETWORK_MAC
+        switch_nid = "device:Switch-1"
+        merged_nodes = {
+            "device:Core-Router": {
+                "kind": "device",
+                "attrs": {"name": "Core-Router", "mac": "02:00:00:00:00:01"},
+            },
+            switch_nid: {
+                "kind": "device",
+                "attrs": {
+                    "name": "Switch-1",
+                    "mac": "02:00:00:00:00:10",
+                    "device_id": "sw_dev_1",
+                },
+            },
+        }
+        dev_reg = _FakeDeviceRegistry([
+            _FakeDevice("sw_dev_1", "Switch-1", {(conn_mac, "02:00:00:00:00:10")}),
+        ])
+        ent_reg = _FakeEntityRegistry([
+            _FakeEntityEntry("binary_sensor.switch_1_status", "sw_dev_1"),
+        ])
+        states = [
+            _FakeState(
+                "binary_sensor.switch_1_status",
+                "on",
+                {
+                    "upstream_type": "box",
+                    "upstream_mac": "02:00:00:00:00:01",
+                    "upstream_port": "eth3",
+                    "uplink_port": 1,
+                },
+            )
+        ]
+        hist_lldp = {
+            "kind": "lldp",
+            "src": "device:Agg-Switch",
+            "dst": switch_nid,
+            "attrs": {"bridge_port": "Port1", "is_historical": True},
+        }
+        stale_hist_via = {
+            "kind": "lldp",
+            "src": "device:Old-Parent",
+            "dst": switch_nid,
+            "attrs": {
+                "type": "ethernet",
+                "bridge_port": "eth3",
+                "port_name": "eth3",
+                "via": "ha_switch_status",
+                "is_historical": True,
+            },
+        }
+        self.assertEqual(
+            topology_mod.apply_switch_upstream_edges(
+                merged_nodes,
+                [hist_lldp, stale_hist_via],
+                states,
+                dev_reg,
+                ent_reg,
+            ),
+            [hist_lldp],
+        )
+
+    def test_no_resolvable_parent_keeps_historical_via_edge(self):
+        conn_mac = topology_mod.dr.CONNECTION_NETWORK_MAC
+        switch_nid = "device:Switch-1"
+        merged_nodes = {
+            switch_nid: {
+                "kind": "device",
+                "attrs": {
+                    "name": "Switch-1",
+                    "mac": "02:00:00:00:00:10",
+                    "device_id": "sw_dev_1",
+                },
+            },
+        }
+        dev_reg = _FakeDeviceRegistry([
+            _FakeDevice("sw_dev_1", "Switch-1", {(conn_mac, "02:00:00:00:00:10")}),
+        ])
+        ent_reg = _FakeEntityRegistry([
+            _FakeEntityEntry("binary_sensor.switch_1_status", "sw_dev_1"),
+        ])
+        states = [
+            _FakeState(
+                "binary_sensor.switch_1_status",
+                "on",
+                {
+                    "upstream_type": "switch",
+                    "upstream_mac": "02:00:00:00:00:99",
+                    "upstream_port": "1",
+                },
+            )
+        ]
+        kept_hist_via = [
+            {
+                "kind": "lldp",
+                "src": "device:Old-Parent",
+                "dst": switch_nid,
+                "attrs": {
+                    "type": "ethernet",
+                    "bridge_port": "eth1",
+                    "port_name": "eth1",
+                    "via": "ha_switch_status",
+                    "is_historical": True,
+                },
+            }
+        ]
+        self.assertEqual(
+            topology_mod.apply_switch_upstream_edges(
+                merged_nodes, kept_hist_via, states, dev_reg, ent_reg
+            ),
+            kept_hist_via,
+        )
+
     def test_replaces_earlier_via_edge_and_resolves_parent_via_sibling(self):
         conn_mac = topology_mod.dr.CONNECTION_NETWORK_MAC
         parent_nid = "device:Core-Router"
