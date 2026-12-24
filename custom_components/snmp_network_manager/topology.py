@@ -1461,6 +1461,12 @@ def apply_switch_upstream_edges(
         if has_snmp_lldp:
             # SNMP/LLDP is the parent of record: a stored fallback edge from an
             # earlier poll has no business here, live or historical.
+            dropped = sum(
+                1
+                for e in edges
+                if e.get("dst") == switch_nid
+                and (e.get("attrs") or {}).get("via") == "ha_switch_status"
+            )
             edges = [
                 e
                 for e in edges
@@ -1469,6 +1475,13 @@ def apply_switch_upstream_edges(
                     and (e.get("attrs") or {}).get("via") == "ha_switch_status"
                 )
             ]
+            if dropped:
+                _LOGGER.debug(
+                    "Dropping %d via: ha_switch_status edge(s) to %s: "
+                    "SNMP LLDP parent exists",
+                    dropped,
+                    switch_nid,
+                )
             continue
 
         parent_nid = find_uplink_parent_node(
@@ -2643,7 +2656,8 @@ class TopologyEngine:
                         dst_name = dst_id.split(":", 1)[1]
                         # ha_tracker labels come from the tracker port number, not the
                         # switch ifName table, so they cannot be validated here.
-                        if dst_name in switch_data and (s_edge.get("attrs") or {}).get("via") != "ha_tracker":
+                        s_via = (s_edge.get("attrs") or {}).get("via")
+                        if dst_name in switch_data and s_via != "ha_tracker":
                             # Verify if the bridge_port is valid for this switch
                             s_data = switch_data[dst_name]
                             valid_ports = set()
@@ -3384,7 +3398,8 @@ class TopologyEngine:
         except Exception as wired_err:
             _LOGGER.error("Error during wired host tracker mapping: %s", wired_err)
 
-        # Single upstream pass: the gateway can't resolve before 7.5, and an earlier edge would be remapped by step 6 anyway.
+        # Single upstream pass: the gateway can't resolve before 7.5, and an
+        # earlier edge would be remapped by step 6 anyway.
         try:
             edges = apply_switch_upstream_edges(
                 merged_nodes,
