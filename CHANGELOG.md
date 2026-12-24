@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.15] - 2026-12-24
+
+### 🐛 Fixed
+- 🗺️ **AP uplink parent from polled switch MACs (`topology.py`)**: when an access point's uplink sensor reports a MAC that no node or device-registry entry carries, the uplink lookup now also checks the switch MACs already polled each round (bridge and interface addresses) before giving up, so the access point is drawn under its real parent switch instead of keeping a stale historical edge. Where the parent switch's forwarding table shows the access point on a known port this round, the new edge carries that port label, otherwise it reads "Uplink" as before.
+
 ## [0.1.14] - 2026-12-24
 
 ### ✨ Added
