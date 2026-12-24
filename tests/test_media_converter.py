@@ -164,6 +164,8 @@ def make_fixture(
     f1_status=None,
     f2_status=None,
     lldp_ok=(SW_A,),
+    absent_b=None,
+    absent_c=None,
     a0_area="area_a",
     f1_area="area_b",
     f2_area="area_c",
@@ -293,9 +295,20 @@ def make_fixture(
     }
     if extra_converters:
         converters.update(copy.deepcopy(extra_converters))
+    # Gone means missing from two successful walks in a row: a historical
+    # edge from the store plus a count of 2. A historical edge with count
+    # 0 is present (one empty walk never takes a room offline).
+    if absent_b is None:
+        absent_b = 0 if live_b else 2
+    if absent_c is None:
+        absent_c = 0 if live_c else 2
     snapshot = {
         "graph": {"nodes": nodes, "edges": edges},
         "lldp_ok": list(lldp_ok),
+        "lldp_absent": [
+            [SW_A, "Port1", SW_B, absent_b],
+            [SW_A, "Port1", SW_C, absent_c],
+        ],
     }
     inputs = {
         "converters": converters,
@@ -552,6 +565,183 @@ class TestMapping(unittest.TestCase):
             kinds,
         )
 
+    def test_converter_with_parent_on_other_switch_not_member(self):
+        snapshot, inputs = make_fixture()
+        snapshot["graph"]["edges"].append({
+            "kind": "fdb",
+            "src": F1_ID,
+            "dst": "device:other_sw",
+            "attrs": {"bridge_port": "Port1", "port_name": "Port1"},
+        })
+        out = media_converter.build_view(snapshot, inputs, True)
+        kinds = edge_keys(out["graph"]["edges"])
+        self.assertIn(
+            edge_key({
+                "kind": "lldp",
+                "src": SW_A,
+                "dst": SW_B,
+                "attrs": {"bridge_port": "Port1", "port_name": "Port1"},
+            }),
+            kinds,
+        )
+        self.assertIn(
+            edge_key({
+                "kind": "lldp",
+                "src": F2_ID,
+                "dst": SW_C,
+                "attrs": {"via": "media_converter"},
+            }),
+            kinds,
+        )
+
+    def test_converter_with_lldp_parent_not_member(self):
+        snapshot, inputs = make_fixture()
+        snapshot["graph"]["edges"].append({
+            "kind": "lldp",
+            "src": "device:other_sw",
+            "dst": F1_ID,
+            "attrs": {"bridge_port": "Port1", "port_name": "Port1"},
+        })
+        out = media_converter.build_view(snapshot, inputs, True)
+        kinds = edge_keys(out["graph"]["edges"])
+        self.assertIn(
+            edge_key({
+                "kind": "lldp",
+                "src": SW_A,
+                "dst": SW_B,
+                "attrs": {"bridge_port": "Port1", "port_name": "Port1"},
+            }),
+            kinds,
+        )
+        self.assertIn(
+            edge_key({
+                "kind": "lldp",
+                "src": F2_ID,
+                "dst": SW_C,
+                "attrs": {"via": "media_converter"},
+            }),
+            kinds,
+        )
+
+    def test_only_own_trunk_edges_stay_member_and_edges_hidden(self):
+        # One poll without LLDP rows on the trunk port stores fdb edges
+        # from the converters to the switch; historical restore keeps
+        # them. They prove membership and are hidden while drawn.
+        snapshot, inputs = make_fixture()
+        own_live = {
+            "kind": "fdb",
+            "src": F1_ID,
+            "dst": SW_A,
+            "attrs": {"bridge_port": "Port1", "port_name": "Port1",
+                      "speed": 2500},
+        }
+        own_hist = {
+            "kind": "fdb",
+            "src": F2_ID,
+            "dst": SW_A,
+            "attrs": {"bridge_port": "Port1", "port_name": "Port1",
+                      "is_historical": True},
+        }
+        snapshot["graph"]["edges"].extend([own_live, own_hist])
+        out = media_converter.build_view(snapshot, inputs, True)
+        kinds = edge_keys(out["graph"]["edges"])
+        self.assertNotIn(edge_key(own_live), kinds)
+        self.assertNotIn(edge_key(own_hist), kinds)
+        # Both rooms still drawn through the path.
+        self.assertIn(
+            edge_key({
+                "kind": "lldp",
+                "src": F1_ID,
+                "dst": SW_B,
+                "attrs": {"via": "media_converter"},
+            }),
+            kinds,
+        )
+        self.assertIn(
+            edge_key({
+                "kind": "lldp",
+                "src": F2_ID,
+                "dst": SW_C,
+                "attrs": {"via": "media_converter"},
+            }),
+            kinds,
+        )
+
+    def test_own_trunk_edge_without_seen_on_is_member(self):
+        snapshot, inputs = make_fixture()
+        del snapshot["graph"]["nodes"][F1_ID]["attrs"]["converter_seen_on"]
+        snapshot["graph"]["edges"].append({
+            "kind": "fdb",
+            "src": F1_ID,
+            "dst": SW_A,
+            "attrs": {"bridge_port": "Port1", "port_name": "Port1"},
+        })
+        out = media_converter.build_view(snapshot, inputs, True)
+        kinds = edge_keys(out["graph"]["edges"])
+        self.assertIn(
+            edge_key({
+                "kind": "lldp",
+                "src": F1_ID,
+                "dst": SW_B,
+                "attrs": {"via": "media_converter"},
+            }),
+            kinds,
+        )
+
+    def test_unpaired_member_keeps_own_trunk_edge(self):
+        snapshot, inputs = make_fixture(f2_area=None)
+        own = {
+            "kind": "fdb",
+            "src": F2_ID,
+            "dst": SW_A,
+            "attrs": {"bridge_port": "Port1", "port_name": "Port1"},
+        }
+        snapshot["graph"]["edges"].append(own)
+        out = media_converter.build_view(snapshot, inputs, True)
+        kinds = edge_keys(out["graph"]["edges"])
+        # The unpaired member keeps its own trunk edge, as in 0.1.13.
+        self.assertIn(edge_key(own), kinds)
+        # The other room is still drawn; its direct line is gone.
+        self.assertIn(
+            edge_key({
+                "kind": "lldp",
+                "src": F1_ID,
+                "dst": SW_B,
+                "attrs": {"via": "media_converter"},
+            }),
+            kinds,
+        )
+        self.assertIn(
+            edge_key({
+                "kind": "lldp",
+                "src": SW_A,
+                "dst": SW_C,
+                "attrs": {"bridge_port": "Port1", "port_name": "Port1"},
+            }),
+            kinds,
+        )
+
+    def test_near_speed_falls_back_to_own_trunk_edge(self):
+        # No last-known place (e.g. the card before the first new poll):
+        # the near side's own trunk edge supplies the uplink speed.
+        snapshot, inputs = make_fixture()
+        del snapshot["graph"]["nodes"][A0_ID]["attrs"]["converter_seen_on"]
+        snapshot["graph"]["edges"].append({
+            "kind": "fdb",
+            "src": A0_ID,
+            "dst": SW_A,
+            "attrs": {"bridge_port": "Port1", "port_name": "Port1",
+                      "speed": 2500},
+        })
+        out = media_converter.build_view(snapshot, inputs, True)
+        near = [
+            e for e in out["graph"]["edges"]
+            if e.get("src") == A0_ID and e.get("dst") == SW_A
+        ]
+        self.assertEqual(len(near), 1)
+        self.assertEqual(near[0]["attrs"].get("speed"), 2500)
+        self.assertEqual(near[0]["attrs"].get("via"), "media_converter")
+
     def test_near_without_speed_omits_speed(self):
         snapshot, inputs = make_fixture(seen_on_speed=None)
         out = media_converter.build_view(snapshot, inputs, True)
@@ -664,7 +854,7 @@ class TestOutageTable(unittest.TestCase):
             set(out["graph"]["nodes"]),
         )
 
-    def test_row03_loft_adapter_dead(self):
+    def test_row03_near_adapter_dead(self):
         snapshot, inputs = make_fixture(
             live_b=False,
             live_c=False,
@@ -675,7 +865,8 @@ class TestOutageTable(unittest.TestCase):
         out = media_converter.build_view(snapshot, inputs, True)
         self.assertEqual(
             down_nodes(out),
-            {A0_ID, SW_B, SW_C, AP_B, CLIENT_B, CLIENT_C, WIFI_B},
+            {A0_ID, F1_ID, F2_ID, SW_B, SW_C, AP_B, CLIENT_B, CLIENT_C,
+             WIFI_B},
         )
         self.assertEqual(
             path_down_edges(out),
@@ -688,7 +879,8 @@ class TestOutageTable(unittest.TestCase):
             },
         )
         self.assertEqual(out["graph"]["nodes"][A0_ID]["attrs"].get("path_note"), None)
-        for nid in (SW_B, SW_C, AP_B, CLIENT_B, CLIENT_C, WIFI_B):
+        for nid in (F1_ID, F2_ID, SW_B, SW_C, AP_B, CLIENT_B, CLIENT_C,
+                    WIFI_B):
             self.assertEqual(
                 out["graph"]["nodes"][nid]["attrs"].get("path_note"),
                 "offline: behind Near Adapter",
@@ -719,6 +911,25 @@ class TestOutageTable(unittest.TestCase):
         self.assertEqual(down_nodes(out), {F1_ID, SW_B, AP_B, CLIENT_B, WIFI_B})
         self.assertEqual(
             path_down_edges(out), {(F1_ID, A0_ID), (F1_ID, SW_B)}
+        )
+
+    def test_row04_other_far_unreadable_gets_not_readable(self):
+        # The cut room's adapter is down; the other far adapter is
+        # unreadable but its room is present, so it is proven working.
+        snapshot, inputs = make_fixture(
+            live_b=False,
+            a0_status=make_status(True, True, {"0000C2": 3482}),
+            f1_status=DARK,
+            f2_status=DARK,
+        )
+        out = media_converter.build_view(snapshot, inputs, True)
+        self.assertEqual(down_nodes(out), {F1_ID, SW_B, AP_B, CLIENT_B, WIFI_B})
+        self.assertEqual(
+            out["graph"]["nodes"][F2_ID]["attrs"].get("path_note"),
+            "status not readable",
+        )
+        self.assertEqual(
+            out["graph"]["nodes"][F2_ID]["attrs"].get("state"), "up"
         )
 
     def test_row06_switch_off_adapter_fine(self):
@@ -768,13 +979,80 @@ class TestOutageTable(unittest.TestCase):
         self.assertEqual(notes(out), {A0_ID: "status not readable"})
 
     def test_row10_lost_advert_ttl(self):
-        snapshot, inputs = make_fixture()
+        # One lost advert: the edge is live, one walk missed it. Present.
+        snapshot, inputs = make_fixture(absent_b=1, absent_c=1)
         out = media_converter.build_view(snapshot, inputs, True)
         self.assertEqual(down_nodes(out), set())
         self.assertEqual(path_down_edges(out), set())
         self.assertEqual(notes(out), {})
 
-    def test_row11_coax_cut_at_loft(self):
+    def test_historical_edge_with_zero_count_is_present(self):
+        # The store keeps the edge as historical while the room lives; a
+        # zero count means the last good walk saw it. All dark proves the
+        # count, not is_historical, decides: the old rule would cut here.
+        snapshot, inputs = make_fixture(
+            live_b=False,
+            live_c=False,
+            absent_b=0,
+            absent_c=0,
+            a0_status=DARK,
+            f1_status=DARK,
+            f2_status=DARK,
+        )
+        out = media_converter.build_view(snapshot, inputs, True)
+        self.assertEqual(down_nodes(out), set())
+        self.assertEqual(path_down_edges(out), set())
+        self.assertEqual(notes(out), {
+            A0_ID: "status not readable",
+            F1_ID: "status not readable",
+            F2_ID: "status not readable",
+        })
+        self.assertNotIn(SW_B, [
+            e.get("dst") for e in out["graph"]["edges"]
+            if e.get("kind") == "lldp" and e.get("src") == SW_A
+            and not (e.get("attrs", {}) or {}).get("via")
+        ])
+
+    def test_first_missed_walk_stays_present(self):
+        # The first successful walk without the row is not an outage yet.
+        snapshot, inputs = make_fixture(
+            live_b=False, live_c=False, absent_b=1, absent_c=1
+        )
+        out = media_converter.build_view(snapshot, inputs, True)
+        self.assertEqual(down_nodes(out), set())
+        self.assertEqual(path_down_edges(out), set())
+        self.assertEqual(notes(out), {})
+
+    def test_missing_absent_row_is_present(self):
+        # A snapshot without counts (e.g. written before the upgrade)
+        # reads every room as present.
+        snapshot, inputs = make_fixture(live_b=False, live_c=False)
+        del snapshot["lldp_absent"]
+        out = media_converter.build_view(snapshot, inputs, True)
+        self.assertEqual(down_nodes(out), set())
+        self.assertEqual(path_down_edges(out), set())
+        self.assertEqual(notes(out), {})
+
+    def test_malformed_absent_rows_ignored(self):
+        snapshot, inputs = make_fixture(
+            live_b=False,
+            live_c=False,
+            a0_status=make_status(True, True, {"0000C2": 3482}),
+            f1_status=DARK,
+        )
+        snapshot["lldp_absent"] = [
+            [SW_A, "Port1", SW_B, 2],
+            "bad-row",
+            [SW_A, "Port1"],
+            [SW_A, "Port1", SW_C, "not-a-count"],
+            None,
+        ]
+        out = media_converter.build_view(snapshot, inputs, True)
+        # Only the well-formed row 2 counts as gone; the malformed row
+        # for the other room reads as present.
+        self.assertEqual(down_nodes(out), {F1_ID, SW_B, AP_B, CLIENT_B, WIFI_B})
+
+    def test_row11_coax_cut_at_near_side(self):
         snapshot, inputs = make_fixture(
             live_b=False,
             live_c=False,
@@ -784,7 +1062,8 @@ class TestOutageTable(unittest.TestCase):
         )
         out = media_converter.build_view(snapshot, inputs, True)
         self.assertEqual(
-            down_nodes(out), {SW_B, SW_C, AP_B, CLIENT_B, CLIENT_C, WIFI_B}
+            down_nodes(out),
+            {F1_ID, F2_ID, SW_B, SW_C, AP_B, CLIENT_B, CLIENT_C, WIFI_B},
         )
         self.assertEqual(
             out["graph"]["nodes"][A0_ID]["attrs"].get("state"), "up"
@@ -793,6 +1072,11 @@ class TestOutageTable(unittest.TestCase):
             out["graph"]["nodes"][A0_ID]["attrs"].get("path_note"),
             "coax link down",
         )
+        for nid in (F1_ID, F2_ID):
+            self.assertEqual(
+                out["graph"]["nodes"][nid]["attrs"].get("path_note"),
+                "offline: behind Near Adapter",
+            )
         # A readable cause leaves its own uplink line unmarked.
         self.assertEqual(
             path_down_edges(out),

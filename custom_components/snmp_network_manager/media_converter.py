@@ -15,6 +15,11 @@ import re
 
 MEDIA_CONVERTER_DOMAINS = frozenset({"gocoax"})
 
+# A room counts as gone only after this many successful walks in a row
+# without its LLDP row. One empty or partial walk never takes a room
+# offline; a failed walk is "unknown" and doesn't move the count.
+LLDP_ABSENT_POLLS = 2
+
 
 def _normalize_mac(mac) -> str:
     """Normalize a MAC address by stripping delimiters and uppercasing."""
@@ -332,6 +337,12 @@ def build_view(snapshot, inputs, enabled):
     converters = (inputs or {}).get("converters", {}) or {}
     switch_areas = (inputs or {}).get("switch_areas", {}) or {}
     walk_ok = set((snapshot or {}).get("lldp_ok", []) or [])
+    absent = {}
+    for row in (snapshot or {}).get("lldp_absent", []) or []:
+        try:
+            absent[(row[0], row[1], row[2])] = int(row[3])
+        except (TypeError, ValueError, IndexError):
+            continue
 
     node_by_mac = {}
     for nid, node in stored_nodes.items():
@@ -379,6 +390,19 @@ def build_view(snapshot, inputs, enabled):
             or (e.get("kind") == "lldp" and e.get("dst") == nid)
         ]
 
+    def own_trunk_edge(edge, nid, switch_id, port):
+        # The stored layer writes one of these whenever a poll has no LLDP
+        # row on the trunk port, and historical restore keeps it. It is the
+        # FDB saying the converter sits behind that port, not a parent
+        # elsewhere, so it proves membership instead of disqualifying it.
+        return (
+            edge.get("kind") == "fdb"
+            and edge.get("src") == nid
+            and edge.get("dst") == switch_id
+            and str(_edge_attrs(edge).get("bridge_port") or "").strip().lower()
+            == str(port).strip().lower()
+        )
+
     drop_indices: set = set()
     added_edges: list = []
     ordered_trunks = sorted(trunks.items(), key=lambda kv: (kv[0][0], str(kv[0][1])))
@@ -394,11 +418,13 @@ def build_view(snapshot, inputs, enabled):
                 )
                     or [])
             )
-            if not any(
+            parents = stored_parents(nid)
+            own = [e for e in parents if own_trunk_edge(e, nid, switch_id, port)]
+            if len(own) != len(parents):
+                continue
+            if not own and not any(
                 list(hit)[:2] == [switch_id, port] for hit in seen_on
             ):
-                continue
-            if stored_parents(nid):
                 continue
             members.append(norm)
         near = [
@@ -437,10 +463,13 @@ def build_view(snapshot, inputs, enabled):
         }
         if not pairs:
             continue
+        seg_nids = {node_by_mac[m] for m in [near_mac, *pairs]}
         for index, edge in enumerate(stored_edges):
             if edge in trunks[(switch_id, port)] and edge.get("dst") in {
                 e.get("dst") for e in pairs.values()
             }:
+                drop_indices.add(index)
+            elif any(own_trunk_edge(edge, n, switch_id, port) for n in seg_nids):
                 drop_indices.add(index)
         seen_hits = [
             list(hit)
@@ -456,6 +485,15 @@ def build_view(snapshot, inputs, enabled):
             (hit[2] for hit in seen_hits if len(hit) > 2 and hit[2] is not None),
             None,
         )
+        if near_speed is None:
+            # No last-known place (e.g. the card before the first new poll):
+            # fall back to the near side's own trunk edge speed.
+            for edge in stored_edges:
+                if own_trunk_edge(edge, near_nid, switch_id, port):
+                    speed = _edge_attrs(edge).get("speed")
+                    if speed is not None:
+                        near_speed = speed
+                        break
         near_attrs = {"bridge_port": port, "port_name": port,
                       "via": "media_converter"}
         if near_speed is not None:
@@ -492,8 +530,13 @@ def build_view(snapshot, inputs, enabled):
         added_edges.extend(seg_edges)
         if switch_id not in walk_ok:
             continue
+        # Gone means missing from two successful walks in a row. A Pass 3
+        # FDB-derived edge looks exactly like the real LLDP edge in the
+        # store, so is_historical is not read here; no row means present.
         live_by_dst = {
-            e.get("dst"): _is_live(e) for e in trunks[(switch_id, port)]
+            e.get("dst"): absent.get((switch_id, port, e.get("dst")), 0)
+            < LLDP_ABSENT_POLLS
+            for e in trunks[(switch_id, port)]
         }
 
         def seen(norm, others):
@@ -525,22 +568,32 @@ def build_view(snapshot, inputs, enabled):
                 cut[dst] = near_mac
             elif not (far_status["readable"] or seen(norm, all_members)):
                 cut[dst] = norm
+        causes = set(cut.values())
+        if near_mac in causes:
+            # HA only reaches the far side through the near adapter.
+            near_name = new_nodes[near_nid]["attrs"].get("name") or near_nid
+            for norm in pairs:
+                node = writable(node_by_mac[norm])
+                node["attrs"]["state"] = "down"
+                node["attrs"]["path_note"] = f"offline: behind {near_name}"
+        for norm in all_members:
+            if norm in causes or (near_mac in causes):
+                continue
+            status = _status_of(converters, norm)
+            if status["readable"]:
+                continue
+            if norm == near_mac:
+                proven = a0_ok
+            else:
+                proven = (
+                    bool(live_by_dst.get(pairs[norm].get("dst")))
+                    or seen(norm, all_members)
+                )
+            if proven:
+                node = writable(node_by_mac[norm])
+                node["attrs"]["state"] = "up"
+                node["attrs"]["path_note"] = "status not readable"
         if not cut:
-            for norm in all_members:
-                status = _status_of(converters, norm)
-                if status["readable"]:
-                    continue
-                if norm == near_mac:
-                    proven = a0_ok
-                else:
-                    proven = (
-                        bool(live_by_dst.get(pairs[norm].get("dst")))
-                        or seen(norm, all_members)
-                    )
-                if proven:
-                    node = writable(node_by_mac[norm])
-                    node["attrs"]["state"] = "up"
-                    node["attrs"]["path_note"] = "status not readable"
             continue
         for dst, cause in cut.items():
             cause_status = _status_of(converters, cause)
