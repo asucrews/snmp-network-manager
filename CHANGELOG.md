@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.1.15] - 2026-12-24
 
 ### 🐛 Fixed
-- 🗺️ **AP uplink parent from polled switch MACs (`topology.py`)**: when an access point's uplink sensor reports a MAC that no node or device-registry entry carries, the uplink lookup now also checks the switch MACs already polled each round (bridge and interface addresses) before giving up, so the access point is drawn under its real parent switch instead of keeping a stale historical edge. Where the parent switch's forwarding table shows the access point on a known port this round, the new edge carries that port label, otherwise it reads "Uplink" as before.
+- 🗺️ **AP uplink parent from polled switch MACs (`topology.py`)**: when an access point's uplink sensor reports a MAC that no node or device-registry entry carries, the uplink lookup now also checks the switch MACs already polled each round (bridge and interface addresses) before giving up, so the access point is drawn under its real parent switch instead of keeping a stale historical edge. The new edge keeps a real port label when one is available from this round's link data (a live forwarding-table or LLDP entry for the access point); otherwise it reads "Uplink".
 
 ## [0.1.14] - 2026-12-24
 

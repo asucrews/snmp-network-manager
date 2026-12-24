@@ -1618,8 +1618,11 @@ def apply_ap_uplink_overrides(
 
     ``switch_macs`` (normalized 12-hex MAC to node ID) is passed through to
     ``find_uplink_parent_node``. When the new parent is a switch, the new
-    edge reuses the port label of a live FDB edge from the AP's own MAC
-    endpoint (or the AP node) to that parent; otherwise it stays "Uplink".
+    edge keeps a real port label when one is available from this round's
+    link data: a live forwarding-table edge for the AP (only present while
+    the AP has no stored ``device:ap:`` node yet), or the live LLDP edge
+    from the same parent that is being replaced; otherwise it stays
+    "Uplink".
     """
     for nid, node in list(merged_nodes.items()):
         attrs = node.get("attrs") or {}
