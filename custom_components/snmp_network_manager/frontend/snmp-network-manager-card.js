@@ -1099,6 +1099,17 @@ class SnmpNetworkManagerCard extends HTMLElement {
     if (side === 'left') return { x0: x - r - 5 - w, x1: x - r - 5, y0: y - h / 2, y1: y + h / 2 };
     if (side === 'below') return { x0: x - w / 2, x1: x + w / 2, y0: y + r + 2, y1: y + r + 2 + h };
     if (side === 'above') return { x0: x - w / 2, x1: x + w / 2, y0: y - r - 2 - h, y1: y - r - 2 };
+    // Above or below, flush to one side (the text ends or starts 0.4 r past the node's centre);
+    // left or right, raised or lowered by half the label.
+    const f = r * 0.4;
+    if (side === 'nnw') return { x0: x + f - w, x1: x + f, y0: y - r - 2 - h, y1: y - r - 2 };
+    if (side === 'nne') return { x0: x - f, x1: x - f + w, y0: y - r - 2 - h, y1: y - r - 2 };
+    if (side === 'ssw') return { x0: x + f - w, x1: x + f, y0: y + r + 2, y1: y + r + 2 + h };
+    if (side === 'sse') return { x0: x - f, x1: x - f + w, y0: y + r + 2, y1: y + r + 2 + h };
+    if (side === 'ene') return { x0: x + r + 5, x1: x + r + 5 + w, y0: y - h, y1: y };
+    if (side === 'ese') return { x0: x + r + 5, x1: x + r + 5 + w, y0: y, y1: y + h };
+    if (side === 'wnw') return { x0: x - r - 5 - w, x1: x - r - 5, y0: y - h, y1: y };
+    if (side === 'wsw') return { x0: x - r - 5 - w, x1: x - r - 5, y0: y, y1: y + h };
     const d = r * 0.75 + 2;
     if (side === 'ne') return { x0: x + d, x1: x + d + w, y0: y - d - h, y1: y - d };
     if (side === 'nw') return { x0: x - d - w, x1: x - d, y0: y - d - h, y1: y - d };
@@ -1117,6 +1128,13 @@ class SnmpNetworkManagerCard extends HTMLElement {
     if (side === 'left') { x = -(r + 5); anchor = 'end'; }
     if (side === 'below') { x = 0; anchor = 'middle'; y0 = r + 12; }
     if (side === 'above') { x = 0; anchor = 'middle'; y0 = -r - 2 - h + 10; }
+    if (side === 'nnw' || side === 'ssw') { x = r * 0.4; anchor = 'end'; }
+    if (side === 'nne' || side === 'sse') { x = -r * 0.4; anchor = 'start'; }
+    if (side === 'nnw' || side === 'nne') y0 = -r - 2 - h + 10;
+    if (side === 'ssw' || side === 'sse') y0 = r + 12;
+    if (side === 'wnw' || side === 'wsw') { x = -(r + 5); anchor = 'end'; }
+    if (side === 'ene' || side === 'wnw') y0 = -h + 10;
+    if (side === 'ese' || side === 'wsw') y0 = 10;
     const d = r * 0.75 + 2;
     if (side === 'ne' || side === 'se') { x = d; anchor = 'start'; }
     if (side === 'nw' || side === 'sw') { x = -d; anchor = 'end'; }
@@ -1134,6 +1152,9 @@ class SnmpNetworkManagerCard extends HTMLElement {
   // lines through nodes, crossings, label room, map edges) in three stages; the best is kept,
   // with a label side per moved node. Only S, its leaf clients and the segment's nodes move,
   // and nodes in `fixed` (saved positions of a custom layout) keep their place.
+  // A label never sits on its own node's lines: if the best placement puts one there, its
+  // labels are chosen again from more sides; if that still fails, the search runs again with
+  // labels on their own lines ruled out (strict).
   _placeConverterSegments(segRoots, adj, width, height, rawNodes, fixed = null) {
     const t0 = (typeof performance !== 'undefined') ? performance.now() : 0;
     const nodes = this._nodes;
@@ -1148,7 +1169,11 @@ class SnmpNetworkManagerCard extends HTMLElement {
     const hasLabel = (n) => n.kind === 'device' || isMediaConverter(n) || epLabels;
     const narrow = width < 600;
     this._narrowMap = width < 420;  // phone: converter labels drop the "media converter" line
-    const SIDES = ['right', 'left', 'below', 'above', 'ne', 'se', 'nw', 'sw'];
+    // The first 8 sides are the normal search's; the strict pass also uses the other 8 (above
+    // or below flush to one side, left or right raised or lowered by half the label).
+    const SIDES = ['right', 'left', 'below', 'above', 'ne', 'se', 'nw', 'sw',
+      'nne', 'nnw', 'sse', 'ssw', 'ene', 'ese', 'wnw', 'wsw'];
+    const PLAIN = 8;
     // Label room is reserved for every path state, so the placement never depends on which
     // nodes are up or down: each side's box is the union of every label the node can show
     // (with or without a client count, reserved as " (00)"; a converter's "media converter" or
@@ -1164,16 +1189,31 @@ class SnmpNetworkManagerCard extends HTMLElement {
       } else if (n.kind === 'device') {
         [name, `${name} (00)`].forEach(t => {
           const nl = this._nodeNameLines(n, t);
-          variants.push(isS || this._narrowMap ? nl : [...nl, 'offline']);
+          variants.push(nl);
+          if (!isS && !this._narrowMap) variants.push([...nl, 'offline']);
         });
       } else {
         variants.push([name]);
       }
       const subOf = (v) => v.length > 1 && (isMediaConverter(n) || v[v.length - 1] === 'offline');
-      return SIDES.map(side => variants.map(v => this._labelBox(0, 0, rOf(n), v, side, subOf(v)))
-        .reduce((a, b) => ({ x0: Math.min(a.x0, b.x0), x1: Math.max(a.x1, b.x1),
-          y0: Math.min(a.y0, b.y0), y1: Math.max(a.y1, b.y1) })));
+      // `parts`: one box per drawn text line of every variant (for the own-line test, which
+      // must see the text, not the space between a long line and a short one).
+      const end = ['left', 'nw', 'sw', 'nnw', 'ssw', 'wnw', 'wsw'];
+      const partsOf = (v, side, b) => v.map((t, i) => {
+        const w = this._textWidth(t, subOf(v) && i > 0 && i === v.length - 1) + 2;
+        const x0 = end.includes(side) ? b.x1 - w : (side === 'above' || side === 'below') ? (b.x0 + b.x1 - w) / 2 : b.x0;
+        return { x0, x1: x0 + w, y0: b.y0 + 13 * i, y1: b.y0 + 13 * (i + 1) };
+      });
+      return SIDES.map(side => {
+        const boxes = variants.map(v => this._labelBox(0, 0, rOf(n), v, side, subOf(v)));
+        return { x0: Math.min(...boxes.map(b => b.x0)), x1: Math.max(...boxes.map(b => b.x1)),
+          y0: Math.min(...boxes.map(b => b.y0)), y1: Math.max(...boxes.map(b => b.y1)),
+          parts: variants.flatMap((v, i) => partsOf(v, side, boxes[i])) };
+      });
     };
+    // Does a line from node (ax, ay) to (bx, by) enter any text line of label rb at (ax, ay)?
+    const ownHit = (ax, ay, bx, by, rb, skip) => rb.parts.some(p =>
+      segInBox(ax, ay, bx, by, { x0: ax + p.x0, x1: ax + p.x1, y0: ay + p.y0, y1: ay + p.y1 }, skip));
     const ov = (ax0, ax1, ay0, ay1, bx0, bx1, by0, by1) =>
       Math.max(0, Math.min(ax1, bx1) - Math.max(ax0, bx0)) * Math.max(0, Math.min(ay1, by1) - Math.max(ay0, by0));
     const segD = (qx, qy, ax, ay, bx, by) => {
@@ -1193,6 +1233,20 @@ class SnmpNetworkManagerCard extends HTMLElement {
         if (x > b.x0 && x < b.x1 && y > b.y0 && y < b.y1) return true;
       }
       return false;
+    };
+    // Does segment a->b enter box q (grown by 1 px)? Its first `skip` px from a (inside a's
+    // circle) don't count.
+    const segInBox = (ax, ay, bx, by, q, skip) => {
+      const dx = bx - ax, dy = by - ay, L = Math.hypot(dx, dy) || 1;
+      let t0 = Math.min(1, skip / L), t1 = 1;
+      const clip = (p, d) => {
+        if (p === 0) return d >= 0;
+        const t = d / p;
+        if (p < 0) { if (t > t1) return false; if (t > t0) t0 = t; } else { if (t < t0) return false; if (t < t1) t1 = t; }
+        return true;
+      };
+      return clip(-dx, ax - q.x0 + 1) && clip(dx, q.x1 + 1 - ax) && clip(-dy, ay - q.y0 + 1) &&
+        clip(dy, q.y1 + 1 - ay) && t1 > t0;
     };
     const base = Math.max(46, Math.min(84, Math.min(width, height) * 0.16));
 
@@ -1315,8 +1369,9 @@ class SnmpNetworkManagerCard extends HTMLElement {
         return { X, Y, PID };
       };
 
-      // stage: 1 = chain only (no S leaves), 2 = + label room check, 3 = + label sides
-      const score = (C, theta, U, shift, stage, sSide = null) => {
+      // stage: 1 = chain only (no S leaves), 2 = + label room check, 3 = + label sides.
+      // strict: labels may not touch their own lines at all and may use all 16 sides.
+      const score = (C, theta, U, shift, stage, sSide = null, strict = false) => {
         const { X, Y, PID } = C;
         const br = {};
         const add = (k, v) => { if (v) br[k] = (br[k] || 0) + v; };
@@ -1353,58 +1408,102 @@ class SnmpNetworkManagerCard extends HTMLElement {
           });
         });
         extEdges.forEach(([k, ext]) => {
-          live.forEach(o => { if (o !== k && segD(X[o], Y[o], X[k], Y[k], ext.x, ext.y) < R[o] + 3) add('extThru', 250); });
+          // (strict: as bad as a label on its own line, so the strict search never trades one for the other)
+          live.forEach(o => { if (o !== k && segD(X[o], Y[o], X[k], Y[k], ext.x, ext.y) < R[o] + 3) add('extThru', strict ? 3000 : 250); });
         });
         const sides = {};
         if (stage === 2) {
           // Every labelled node needs one side clear of icons and inside the map.
           live.forEach(k => {
             if (!lab[k]) return;
-            const opts = (k === 0 && sSide !== null) ? [rel[k][sSide]] : rel[k];
+            const opts = (k === 0 && sSide !== null) ? [rel[k][sSide]] : rel[k].slice(0, strict ? SIDES.length : PLAIN);
             const free = opts.some(b => {
               const x0 = X[k] + b.x0, x1 = X[k] + b.x1, y0 = Y[k] + b.y0, y1 = Y[k] + b.y1;
               if (x0 < 4 || x1 > width - 4 || y0 < 4 || y1 > height - 4) return false;
               for (const o of live) if (o !== k && ov(x0, x1, y0, y1, X[o] - R[o] - 1, X[o] + R[o] + 1, Y[o] - R[o] - 1, Y[o] + R[o] + 1) > 0) return false;
               for (let q = 0; q < NX.length; q++) if (ov(x0, x1, y0, y1, NX[q] - NR[q] - 1, NX[q] + NR[q] + 1, NY[q] - NR[q] - 1, NY[q] + NR[q] + 1) > 0) return false;
+              if (strict) {
+                // ... and clear of the node's own lines.
+                for (const o of live) if (o !== k && (PID[o] === k || PID[k] === o) && ownHit(X[k], Y[k], X[o], Y[o], b, R[k] + 2)) return false;
+                for (const [ek, ext] of extEdges) if (ek === k && ownHit(X[k], Y[k], ext.x, ext.y, b, R[k] + 2)) return false;
+              }
               return true;
             });
             if (!free) add('noFreeSide', 300);
           });
         }
         if (stage === 3) {
-          const boxes = [...nearBoxes];
           const lines = [];
           live.forEach(k => { if (PID[k] >= 0) lines.push([PID[k], k, null]); });
           extEdges.forEach(([k, ext]) => lines.push([k, -1, ext]));
-          live.forEach(k => {
-            if (!lab[k]) return;
-            let best = null;
-            rel[k].forEach((rb, si) => {
-              const b = { x0: X[k] + rb.x0, x1: X[k] + rb.x1, y0: Y[k] + rb.y0, y1: Y[k] + rb.y1 };
-              // S prefers the side its leaf arc was built around, but may take another.
-              let s = (k === 0 && sSide !== null) ? (si === sSide ? 0 : 20) : si * 2;
-              boxes.forEach(o => { const a = ov(b.x0 - 2, b.x1 + 2, b.y0 - 1, b.y1 + 1, o.x0, o.x1, o.y0, o.y1); if (a > 0) s += 400 + a * 3; });
-              for (let q = 0; q < NX.length; q++) {
-                const a = ov(b.x0, b.x1, b.y0, b.y1, NX[q] - NR[q] - 1, NX[q] + NR[q] + 1, NY[q] - NR[q] - 1, NY[q] + NR[q] + 1);
-                if (a > 0) s += 400 + a * 3;
-              }
-              live.forEach(o => {
-                if (o === k) return;
-                const a = ov(b.x0, b.x1, b.y0, b.y1, X[o] - R[o] - 1, X[o] + R[o] + 1, Y[o] - R[o] - 1, Y[o] + R[o] + 1);
-                if (a > 0) s += 400 + a * 3;
-              });
-              lines.forEach(([u, v, ext]) => {
-                const ux = X[u], uy = Y[u], vx = ext ? ext.x : X[v], vy = ext ? ext.y : Y[v];
-                // A label may touch its own lines only right next to its node.
-                if (u === k) { if (lineInBox(ux, uy, vx, vy, b, 0.25)) s += 300; } else if (v === k) { if (lineInBox(vx, vy, ux, uy, b, 0.25)) s += 300; } else if (lineInBox(ux, uy, vx, vy, b, 0.1)) s += 300;
-              });
-              s += 40 * (Math.max(0, 4 - b.x0) + Math.max(0, b.x1 - (width - 4)) + Math.max(0, 4 - b.y0) + Math.max(0, b.y1 - (height - 4)));
-              if (!best || s < best.s) best = { s, side: SIDES[si], b };
+          const labelled = live.filter(k => lab[k]);
+          // Each side's cost apart from the other path labels: side order, labels of nearby
+          // nodes, icons, lines, map edges. `own`: one of the node's own lines enters the label
+          // (exact test; only the part inside the node's circle is ignored).
+          const opts = new Map();
+          labelled.forEach(k => opts.set(k, rel[k].slice(0, strict ? SIDES.length : PLAIN).map((rb, si) => {
+            const b = { x0: X[k] + rb.x0, x1: X[k] + rb.x1, y0: Y[k] + rb.y0, y1: Y[k] + rb.y1 };
+            // S prefers the side its leaf arc was built around, but may take another.
+            let s = (k === 0 && sSide !== null) ? (si === sSide ? 0 : 20) : si * 2;
+            // hits: icons (circle against the label) and labels under this label, as the map
+            // shows them; out: the label leaves the map. Only for choosing between placements,
+            // the cost s is unchanged.
+            let own = false, hits = 0;
+            const onIcon = (x, y, r) => rb.parts.some(p => Math.hypot(Math.max(X[k] + p.x0 - x, 0, x - X[k] - p.x1),
+              Math.max(Y[k] + p.y0 - y, 0, y - Y[k] - p.y1)) < r);
+            nearBoxes.forEach(o => { const a = ov(b.x0 - 2, b.x1 + 2, b.y0 - 1, b.y1 + 1, o.x0, o.x1, o.y0, o.y1); if (a > 0) { s += 400 + a * 3; hits++; } });
+            for (let q = 0; q < NX.length; q++) {
+              const a = ov(b.x0, b.x1, b.y0, b.y1, NX[q] - NR[q] - 1, NX[q] + NR[q] + 1, NY[q] - NR[q] - 1, NY[q] + NR[q] + 1);
+              if (a > 0) { s += 400 + a * 3; if (onIcon(NX[q], NY[q], NR[q])) hits++; }
+            }
+            live.forEach(o => {
+              if (o === k) return;
+              const a = ov(b.x0, b.x1, b.y0, b.y1, X[o] - R[o] - 1, X[o] + R[o] + 1, Y[o] - R[o] - 1, Y[o] + R[o] + 1);
+              if (a > 0) { s += 400 + a * 3; if (onIcon(X[o], Y[o], R[o])) hits++; }
             });
-            sides[ids[k]] = best.side;
-            boxes.push(best.b);
-            add('labels', best.s);
-            if (best.s >= 150) add('label:' + nameOf(ids[k]), best.s);
+            lines.forEach(([u, v, ext]) => {
+              const ux = X[u], uy = Y[u], vx = ext ? ext.x : X[v], vy = ext ? ext.y : Y[v];
+              if (u === k || v === k) {
+                const hit = u === k ? ownHit(ux, uy, vx, vy, rb, R[k] + 2) : ownHit(vx, vy, ux, uy, rb, R[k] + 2);
+                own = own || hit;
+                if (strict) { if (hit) s += 3000; } else if (u === k ? lineInBox(ux, uy, vx, vy, b, 0.25) : lineInBox(vx, vy, ux, uy, b, 0.25)) s += 300;
+              } else if (lineInBox(ux, uy, vx, vy, b, 0.1)) s += 300;
+            });
+            s += 40 * (Math.max(0, 4 - b.x0) + Math.max(0, b.x1 - (width - 4)) + Math.max(0, 4 - b.y0) + Math.max(0, b.y1 - (height - 4)));
+            const out = b.x0 < 0 || b.x1 > width || b.y0 < 0 || b.y1 > height;
+            return { s, b, side: SIDES[si], own, hits, out };
+          })));
+          const clash = (b, o) => { const a = ov(b.x0 - 2, b.x1 + 2, b.y0 - 1, b.y1 + 1, o.x0, o.x1, o.y0, o.y1); return a > 0 ? 400 + a * 3 : 0; };
+          // Normal: labels in path order, each against the ones before it. Strict: the node
+          // with the fewest clear sides first (an easy node can't take a crowded node's only
+          // clear side), then every label once more against all the others.
+          const order = strict ? labelled.map(k => [k, opts.get(k).filter(o => o.s < 300).length])
+            .sort((a, b) => a[1] - b[1] || a[0] - b[0]).map(([k]) => k) : labelled;
+          const pick = new Map();
+          const choose = (k) => {
+            let best = null;
+            opts.get(k).forEach(c => {
+              let s = c.s;
+              pick.forEach((o, j) => { if (j !== k) s += clash(c.b, o.b); });
+              if (!best || s < best.s) best = c;
+              if (best === c) best = { ...c, s };
+            });
+            pick.set(k, opts.get(k).find(o => o.side === best.side));
+          };
+          order.forEach(choose);
+          if (strict) order.forEach(choose);
+          const done = [];
+          labelled.forEach(k => {
+            const c = pick.get(k);
+            let s = c.s, hits = c.hits;
+            done.forEach(o => { const v = clash(c.b, o); s += v; if (v) hits++; });
+            done.push(c.b);
+            sides[ids[k]] = c.side;
+            add('labels', s);
+            if (s >= 150) add('label:' + nameOf(ids[k]), s);
+            if (c.own) add('label:own', 1);
+            add('label:hits', hits);
+            if (c.out) add('label:out', 1);
           });
         }
         const pen = Object.entries(br).filter(([key]) => !key.startsWith('label:')).reduce((x, [, v]) => x + v, 0);
@@ -1452,21 +1551,49 @@ class SnmpNetworkManagerCard extends HTMLElement {
           }
         }
       }
-      let cands = [];
       const seeds = [...bestPerDir.filter(Boolean), ...stage1.sort((x, y) => x.pen - y.pen).slice(0, 24)];
-      seeds.forEach(c => {
-        const sideOpts = sLeaves.length && rel[0] ? [0, 1, 2, 3, 4, 5, 6, 7] : [null];
-        sideOpts.forEach(sSide => [0, 0.7, -0.7].forEach(rot => {
-          const r = score(build(c.theta, c.U, sSide, c.fork, c.shift, rot), c.theta, c.U, c.shift, 2, sSide);
-          cands.push({ ...c, sSide, rot, pen: r.pen });
-        }));
-      });
-      cands = cands.sort((x, y) => x.pen - y.pen).slice(0, narrow ? 160 : 30);
-      cands.forEach(c => {
-        const C = build(c.theta, c.U, c.sSide, c.fork, c.shift, c.rot);
-        const r = score(C, c.theta, c.U, c.shift, 3, c.sSide);
-        if (!best || r.pen < best.pen - 1e-9) best = { ...c, ...r, C };
-      });
+      const search = (strict) => {
+        let cands = [], top = null;
+        seeds.forEach(c => {
+          const sideOpts = sLeaves.length && rel[0] ? [0, 1, 2, 3, 4, 5, 6, 7] : [null];
+          sideOpts.forEach(sSide => [0, 0.7, -0.7].forEach(rot => {
+            const r = score(build(c.theta, c.U, sSide, c.fork, c.shift, rot), c.theta, c.U, c.shift, 2, sSide, strict);
+            cands.push({ ...c, sSide, rot, pen: r.pen });
+          }));
+        });
+        cands = cands.sort((x, y) => x.pen - y.pen).slice(0, narrow ? 160 : 30);
+        cands.forEach(c => {
+          const C = build(c.theta, c.U, c.sSide, c.fork, c.shift, c.rot);
+          const r = score(C, c.theta, c.U, c.shift, 3, c.sSide, strict);
+          if (!top || r.pen < top.pen - 1e-9) top = { ...c, ...r, C };
+        });
+        return top;
+      };
+      best = search(false);
+      if (best.br['label:own']) {
+        // A label sits on its own line: first try only new label sides for the same placement,
+        // then a strict search. Placements already clear are kept exactly as they were.
+        // New sides count only if they add no clash (each clash costs 300 or more; side order
+        // adds at most 2 per step, so 200 allows any change of side alone) and no collision.
+        const relabel = score(best.C, best.theta, best.U, best.shift, 3, best.sSide, true);
+        const n = (r, key) => r.br['label:' + key] || 0;
+        if (!n(relabel, 'own') && (relabel.br.labels || 0) <= (best.br.labels || 0) + 200 &&
+            n(relabel, 'hits') <= n(best, 'hits') && n(relabel, 'out') <= n(best, 'out')) {
+          best = { ...best, ...relabel, redo: 'labels' };
+        } else {
+          // The strict search wins only with fewer labels on their own lines and without
+          // paying for it with collisions: fewer icons or labels under labels than before, or
+          // none (on a phone-width map at most one, the touch the phone layout already allows),
+          // and no more lines through nodes or crossing path lines.
+          const strict = search(true);
+          const allow = this._narrowMap ? 1 : 0;
+          const thru = (r) => ['lineThruObs', 'lineThruGroup', 'extThru', 'crossGroup'].reduce((t, key) => t + (r.br[key] || 0), 0);
+          if (n(strict, 'own') < n(best, 'own') && (n(strict, 'hits') <= allow || n(strict, 'hits') < n(best, 'hits')) &&
+              n(strict, 'out') <= n(best, 'out') && thru(strict) <= thru(best)) {
+            best = { ...strict, redo: 'search' };
+          }
+        }
+      }
       if (this._segCache.size >= 16) this._segCache.delete(this._segCache.keys().next().value);
       this._segCache.delete(cacheKey);
       this._segCache.set(cacheKey, { theta: best.theta, U: best.U, fork: best.fork, shift: best.shift,
@@ -1479,7 +1606,7 @@ class SnmpNetworkManagerCard extends HTMLElement {
         if (best.sides[id]) n.labelSide = best.sides[id];
         nodes[id] = n;
       });
-      this._segDebug = { pen: Math.round(best.pen), shift: best.shift, cached: !!best.cached,
+      this._segDebug = { pen: Math.round(best.pen), shift: best.shift, cached: !!best.cached, redo: best.redo || null,
         ms: Math.round(((typeof performance !== 'undefined') ? performance.now() : 0) - t0),
         br: Object.fromEntries(Object.entries(best.br).filter(([, v]) => v > 1).map(([key, v]) => [key, Math.round(v)])) };
     });
