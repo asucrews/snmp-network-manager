@@ -11,6 +11,7 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.storage import Store
 
 from .const import DOMAIN
+from .media_converter import get_media_converter_macs
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -1391,6 +1392,35 @@ def _lookup_device_entry(dev_reg: dr.DeviceRegistry | None, device_id: str):
     return None
 
 
+def apply_converter_seen_on(merged_nodes, trunk_fdb_hits, converter_macs):
+    """Stamp converter nodes with their last-known trunk location.
+
+    For each endpoint node whose MAC is in ``converter_macs``: when the FDB
+    trunk skip saw it this poll, set ``attrs["converter_seen_on"]`` to the
+    sorted unique ``[switch_id, port_name, speed]`` list (cap 8); otherwise
+    keep the stored value, which is the last known place. Nodes whose MAC is
+    no longer a converter lose the attribute (stored attrs persist).
+    """
+    hits = trunk_fdb_hits or {}
+    converters = converter_macs or set()
+    for node in (merged_nodes or {}).values():
+        attrs = node.setdefault("attrs", {})
+        mac = normalize_mac(attrs.get("mac"))
+        if not mac or mac not in converters:
+            attrs.pop("converter_seen_on", None)
+            continue
+        if node.get("kind") != "endpoint":
+            continue
+        node_hits = hits.get(mac)
+        if not node_hits:
+            continue
+        ordered = sorted(
+            {(s, p, sp) for s, p, sp in node_hits},
+            key=lambda t: (t[0], t[1], t[2] if t[2] is not None else -1),
+        )
+        attrs["converter_seen_on"] = [[s, p, sp] for s, p, sp in ordered[:8]]
+
+
 def apply_switch_upstream_edges(
     merged_nodes: dict,
     edges: list,
@@ -1875,6 +1905,7 @@ class TopologyEngine:
         known_macs = set()
         known_mac_to_switch_id = {}
         pending_gateway_fdb_links = []
+        trunk_fdb_hits = {}
         for dev in dev_reg.devices:
             is_switch = False
             for entry_id in get_device_config_entry_ids(dev):
@@ -2500,7 +2531,18 @@ class TopologyEngine:
                                 # Map the client directly to the AP instead of the switch
                                 target_id = neighbor_id
                             else:
-                                # Switch-to-switch trunk: skip
+                                # Switch-to-switch trunk: skip. Record the
+                                # hit so a media converter seen here can be
+                                # mapped by its device area at view time.
+                                hit_idx = (
+                                    baseport_map[port]
+                                    if port in baseport_map
+                                    else port
+                                )
+                                hit_speed = ifspeed_map.get(hit_idx)
+                                trunk_fdb_hits.setdefault(
+                                    normalize_mac(mac), []
+                                ).append((switch_id, port_name, hit_speed))
                                 continue
                             
                         edge_attrs = {"bridge_port": port_name}
@@ -3411,6 +3453,17 @@ class TopologyEngine:
         except Exception as upstream_err:
             _LOGGER.error("Error during switch upstream mapping: %s", upstream_err)
 
+        # Media converters: stamp where they were last seen behind a trunk
+        # port. Stored attrs persist, so this keeps the last known place.
+        try:
+            apply_converter_seen_on(
+                merged_nodes,
+                trunk_fdb_hits,
+                get_media_converter_macs(dev_reg),
+            )
+        except Exception as converter_err:
+            _LOGGER.error("Error updating converter seen-on data: %s", converter_err)
+
         # 7.6 Apply Config Flow Exclusions
         exclude_macs = {normalize_mac(m) for m in str(options.get("exclude_macs", "")).split(",") if m.strip()}
         
@@ -3586,8 +3639,16 @@ class TopologyEngine:
                 if n_attrs.get("name"):
                     n_attrs["name"] = format_friendly_name(n_attrs["name"])
 
+        lldp_ok = sorted(
+            f"device:{name}"
+            for name, data in (switch_data or {}).items()
+            if isinstance((data or {}).get("lldp_names"), (list, tuple))
+            or isinstance((data or {}).get("lldp_rem_chassis"), (list, tuple))
+        )
+
         snapshot = {
             "snapshot_id": f"snap_{int(time.time())}",
+            "lldp_ok": lldp_ok,
             "collected_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
             "expires_at": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(time.time() + 300)),
             "ttl_seconds": 300,
