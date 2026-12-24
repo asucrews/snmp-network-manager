@@ -2641,7 +2641,9 @@ class TopologyEngine:
                     dst_id = s_edge.get("dst", "")
                     if dst_id.startswith("device:"):
                         dst_name = dst_id.split(":", 1)[1]
-                        if dst_name in switch_data:
+                        # ha_tracker labels come from the tracker port number, not the
+                        # switch ifName table, so they cannot be validated here.
+                        if dst_name in switch_data and (s_edge.get("attrs") or {}).get("via") != "ha_tracker":
                             # Verify if the bridge_port is valid for this switch
                             s_data = switch_data[dst_name]
                             valid_ports = set()

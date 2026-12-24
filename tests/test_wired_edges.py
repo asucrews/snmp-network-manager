@@ -1272,6 +1272,166 @@ class TestEndToEndPrune(unittest.TestCase):
             ],
         )
 
+    def test_offline_tracker_edge_restored_despite_port_mismatch(self):
+        conn_mac = topology_mod.dr.CONNECTION_NETWORK_MAC
+        oid_base_mac = topology_mod.OID_BASE_MAC
+        oid_if_name = topology_mod.OID_IF_NAME
+
+        class FakeSnmpClient:
+            def __init__(self):
+                self.host = None
+
+            async def _async_get_one(self, oid: str):
+                if oid == oid_base_mac:
+                    return "02:00:00:00:00:10"
+                if oid == "1.3.6.1.2.1.1.1.0":
+                    return "Managed Switch"
+                return None
+
+            async def _async_walk(self, oid: str):
+                if oid == oid_if_name:
+                    return [(f"{oid_if_name}.2", "Port-2")]
+                return []
+
+        edge_entry = MagicMock()
+        edge_entry.title = "Edge-Switch"
+        edge_entry.data = {}
+        edge_entry.runtime_data = MagicMock(client=FakeSnmpClient())
+
+        dev_reg = _FakeDeviceRegistry([
+            _FakeDevice("edge_snmp_dev", "Edge-Switch"),
+            _FakeDevice(
+                "edge_fw_dev",
+                "Edge Switch Local",
+                {(conn_mac, "02:00:00:00:00:10")},
+            ),
+        ])
+        ent_reg = _FakeEntityRegistry([])
+
+        states = [
+            _FakeState(
+                "device_tracker.wired_host",
+                "not_home",
+                MappingProxyType({
+                    "is_wired": True,
+                    "mac": "02:00:00:00:01:60",
+                    "host_name": "Wired-Host",
+                    "switch_mac": "02:00:00:00:00:10",
+                    "switch_name": "Edge-Switch",
+                    "switch_port": 9,
+                }),
+            ),
+        ]
+
+        hass = MagicMock()
+        hass.async_add_executor_job = AsyncMock(
+            side_effect=lambda fn, *args: fn(*args)
+        )
+        hass.config_entries.async_entries.return_value = [edge_entry]
+        hass.config_entries.async_get_entry.return_value = None
+        hass.states.async_all.return_value = states
+        hass.states.get = lambda eid: next((s for s in states if s.entity_id == eid), None)
+
+        stored_tracker_edge = {
+            "kind": "fdb",
+            "src": "endpoint:02:00:00:00:01:60",
+            "dst": "device:Edge-Switch",
+            "attrs": {
+                "bridge_port": "9",
+                "port_name": "9",
+                "via": "ha_tracker",
+            },
+        }
+        stored_plain_edge = {
+            "kind": "fdb",
+            "src": "endpoint:02:00:00:00:01:61",
+            "dst": "device:Edge-Switch",
+            "attrs": {"bridge_port": "Bogus-Port"},
+        }
+        mock_store = MagicMock()
+        mock_store.async_load = AsyncMock(
+            return_value={
+                "nodes": {
+                    "endpoint:02:00:00:00:01:60": {
+                        "kind": "endpoint",
+                        "attrs": {
+                            "name": "Wired-Host",
+                            "mac": "02:00:00:00:01:60",
+                        },
+                    },
+                    "endpoint:02:00:00:00:01:61": {
+                        "kind": "endpoint",
+                        "attrs": {
+                            "name": "Other-Host",
+                            "mac": "02:00:00:00:01:61",
+                        },
+                    },
+                },
+                "last_snapshot": {
+                    "graph": {
+                        "nodes": {},
+                        "edges": [stored_tracker_edge, stored_plain_edge],
+                    }
+                },
+            }
+        )
+        mock_store.async_save = AsyncMock()
+
+        def _fake_correlate(_hass, mac, ip, name):
+            if name == "Edge-Switch":
+                return next(d for d in dev_reg.devices if d.id == "edge_fw_dev")
+            return None
+
+        with (
+            patch.object(topology_mod, "Store", return_value=mock_store),
+            patch.object(topology_mod.dr, "async_get", return_value=dev_reg),
+            patch.object(topology_mod.er, "async_get", return_value=ent_reg),
+            patch.object(
+                topology_mod.er,
+                "async_entries_for_device",
+                side_effect=lambda reg, did, include_disabled_entities=False: [
+                    e for e in reg.entities if e.device_id == did
+                ],
+            ),
+            patch.object(topology_mod, "read_local_arp", return_value={}),
+            patch.object(
+                topology_mod,
+                "find_correlated_device",
+                side_effect=_fake_correlate,
+            ),
+        ):
+            dev_reg.async_get = lambda did: next(
+                (d for d in dev_reg.devices if d.id == did), None
+            )
+            ent_reg.async_get = lambda eid: next(
+                (e for e in ent_reg.entities if e.entity_id == eid), None
+            )
+            engine = topology_mod.TopologyEngine(hass, entry_id=None)
+            engine.async_sync_device_registry = MagicMock()
+            snap = asyncio.run(engine.fetch_topology())
+
+        edges = snap["graph"]["edges"]
+        self.assertEqual(
+            [e for e in edges if e.get("src") == "endpoint:02:00:00:00:01:60"],
+            [
+                {
+                    "kind": "fdb",
+                    "src": "endpoint:02:00:00:00:01:60",
+                    "dst": "device:Edge-Switch",
+                    "attrs": {
+                        "bridge_port": "9",
+                        "port_name": "9",
+                        "via": "ha_tracker",
+                        "is_historical": True,
+                    },
+                }
+            ],
+        )
+        self.assertEqual(
+            [e for e in edges if e.get("src") == "endpoint:02:00:00:00:01:61"],
+            [],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
