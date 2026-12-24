@@ -863,6 +863,29 @@ class SnmpNetworkManagerCard extends HTMLElement {
       return count;
     };
     
+    // A parent whose children are all leaf endpoints (e.g. AP clients or switch access port
+    // clients) gets them in a clean circle directly around it: one ring as in 0.1.13, or (twoRows)
+    // two staggered rows 14 px apart with the dots of a row 14 px apart.
+    const isLeafEndpoint = (cId) => {
+      const child = newNodes[cId];
+      return child?.kind === 'endpoint' && !isMediaConverter(child) && (adj[cId] || []).length === 0;
+    };
+    const placeCluster = (node, children, twoRows = false) => {
+      const numChildren = children.length;
+      const clusterRadius = twoRows ? Math.max(65, (14 * numChildren) / (4 * Math.PI))
+        : Math.min(65 + numChildren * 2.5, 120);
+      children.forEach((childId, idx) => {
+        const angle = (2 * Math.PI * idx) / numChildren;
+        const rr = clusterRadius + (twoRows && idx % 2 ? 14 : 0);
+        const childNode = { ...newNodes[childId], id: childId };
+        childNode.x = node.x + rr * Math.cos(angle);
+        childNode.y = node.y + rr * Math.sin(angle);
+        childNode.x = Math.max(30, Math.min(width - 30, childNode.x));
+        childNode.y = Math.max(30, Math.min(height - 30, childNode.y));
+        this._nodes[childId] = childNode;
+      });
+    };
+
     // Step 6: Recursive positioning function
     const positionSubtree = (nodeId, depth, parentX, parentY, startAngle, endAngle) => {
       const node = { ...newNodes[nodeId], id: nodeId };
@@ -918,22 +941,8 @@ class SnmpNetworkManagerCard extends HTMLElement {
       
       // If all children are endpoints (e.g. AP clients or switch access port clients),
       // arrange them in a clean circular cluster directly around this parent device node!
-      const allChildrenEndpoints = children.every(cId => {
-        const child = newNodes[cId];
-        return child?.kind === 'endpoint' && !isMediaConverter(child) && (adj[cId] || []).length === 0;
-      });
-      if (allChildrenEndpoints && children.length > 0 && !hasSegChild(nodeId)) {
-        const numChildren = children.length;
-        const clusterRadius = Math.min(65 + numChildren * 2.5, 120);
-        children.forEach((childId, idx) => {
-          const angle = (2 * Math.PI * idx) / numChildren;
-          const childNode = { ...newNodes[childId], id: childId };
-          childNode.x = node.x + clusterRadius * Math.cos(angle);
-          childNode.y = node.y + clusterRadius * Math.sin(angle);
-          childNode.x = Math.max(30, Math.min(width - 30, childNode.x));
-          childNode.y = Math.max(30, Math.min(height - 30, childNode.y));
-          this._nodes[childId] = childNode;
-        });
+      if (children.every(isLeafEndpoint) && children.length > 0 && !hasSegChild(nodeId)) {
+        placeCluster(node, children);
         return;
       }
 
@@ -975,7 +984,18 @@ class SnmpNetworkManagerCard extends HTMLElement {
         this._nodes[rootId] = node;
         
         const children = ownChildren(rootId);
-        if (children.length > 0) {
+        // With a converter path on the map, a root whose children are all leaf endpoints (an
+        // access point named like a gateway) keeps them in a circle around itself, as a non-root
+        // parent does, instead of a ring around the whole map: the path needs that space.
+        if (segRoots.size > 0 && children.length > 0 && children.every(isLeafEndpoint) && !hasSegChild(rootId)) {
+          children.sort((a, b) => {
+            const nameA = newNodes[a]?.attrs?.name || a.split(':').pop();
+            const nameB = newNodes[b]?.attrs?.name || b.split(':').pop();
+            return nameA.localeCompare(nameB);
+          });
+          // Below 600 px wide a large one goes in two staggered rows, to leave the path room.
+          placeCluster(node, children, width < 600 && children.length > 30);
+        } else if (children.length > 0) {
           const childWeights = children.map(cId => getDescendantCount(cId));
           const totalChildWeight = childWeights.reduce((sum, w) => sum + w, 0);
           
@@ -1294,7 +1314,9 @@ class SnmpNetworkManagerCard extends HTMLElement {
         const inS = group.has(e.src), inD = group.has(e.dst);
         const a = nodes[e.src], b = nodes[e.dst];
         if (!a || !b) return;
-        if (!inS && !inD) { if (nearSet.has(e.src) || nearSet.has(e.dst)) obsEdges.push([a.x, a.y, b.x, b.y]); }
+        if (!inS && !inD) {
+          if (nearSet.has(e.src) || nearSet.has(e.dst)) obsEdges.push([a.x, a.y, b.x, b.y, !isLeaf(e.src) && !isLeaf(e.dst)]);
+        }
         else if (inS !== inD) extEdges.push([idx[inS ? e.src : e.dst], inS ? b : a]);
       });
 
@@ -1382,6 +1404,9 @@ class SnmpNetworkManagerCard extends HTMLElement {
         live.forEach((k, i) => {
           const x = X[k], y = Y[k], r = R[k];
           add('bounds', 60 * (Math.max(0, m - x) + Math.max(0, x - (width - m)) + Math.max(0, m - y) + Math.max(0, y - (height - m))));
+          // An uplink elsewhere on the map (a line between two devices, e.g. a gateway to an
+          // access point) through this node: it would read as a connection.
+          obsEdges.forEach(e => { if (e[4] && segD(x, y, e[0], e[1], e[2], e[3]) < r + 3) add('obsThru', 600); });
           for (let q = 0; q < NX.length; q++) {
             const dx = x - NX[q], dy = y - NY[q];
             const c = Math.sqrt(dx * dx + dy * dy) - r - NR[q];
@@ -1409,7 +1434,7 @@ class SnmpNetworkManagerCard extends HTMLElement {
         });
         extEdges.forEach(([k, ext]) => {
           // (strict: as bad as a label on its own line, so the strict search never trades one for the other)
-          live.forEach(o => { if (o !== k && segD(X[o], Y[o], X[k], Y[k], ext.x, ext.y) < R[o] + 3) add('extThru', strict ? 3000 : 250); });
+          live.forEach(o => { if (o !== k && segD(X[o], Y[o], X[k], Y[k], ext.x, ext.y) < R[o] + 3) add('extThru', strict ? 3000 : 1500); });
         });
         const sides = {};
         if (stage === 2) {
@@ -1521,7 +1546,11 @@ class SnmpNetworkManagerCard extends HTMLElement {
       const cacheKey = [a0, Math.round(width), Math.round(height), epLabels ? 1 : 0, pathIds.join(','),
         fixed ? `F${fixed.size}:${Math.round(S.x)},${Math.round(S.y)}` : ''].join('|');
       if (!this._segCache) this._segCache = new Map();
-      const hit = this._segCache.get(cacheKey);
+      const cached = this._segCache.get(cacheKey);
+      // S's step is kept as a fixed direction on the map (like theta), not relative to
+      // `outward`, which turns a little whenever other nodes move: S then moves exactly as its
+      // 0.1.13 position does.
+      const hit = cached && { ...cached, shift: { d: cached.shift.d, a: cached.shift.a - outward } };
       let best = null;
       const chainPen = (c) => score(build(c.theta, c.U, null, c.fork, c.shift, 0), c.theta, c.U, c.shift, 1).pen;
       if (hit && chainPen(hit) <= hit.chainPen + 1000) {
@@ -1530,7 +1559,7 @@ class SnmpNetworkManagerCard extends HTMLElement {
       if (!best) {
       const shifts = [{ d: 0, a: 0 }];
       if (sMovable) {
-        const dirs = narrow ? [0, Math.PI / 4, -Math.PI / 4, Math.PI / 2, -Math.PI / 2] : [0];
+        const dirs = [0, Math.PI / 4, -Math.PI / 4, Math.PI / 2, -Math.PI / 2];
         const dists = narrow ? [0.5, 1, 1.5, 2] : [0.5, 1];
         dirs.forEach(a => dists.forEach(f => shifts.push({ d: base * f, a })));
       }
@@ -1596,7 +1625,8 @@ class SnmpNetworkManagerCard extends HTMLElement {
       }
       if (this._segCache.size >= 16) this._segCache.delete(this._segCache.keys().next().value);
       this._segCache.delete(cacheKey);
-      this._segCache.set(cacheKey, { theta: best.theta, U: best.U, fork: best.fork, shift: best.shift,
+      this._segCache.set(cacheKey, { theta: best.theta, U: best.U, fork: best.fork,
+        shift: { d: best.shift.d, a: best.shift.a + outward },
         sSide: best.sSide, rot: best.rot, pen: best.pen, sides: best.sides, chainPen: chainPen(best) });
       }
       ids.forEach((id, k) => {
