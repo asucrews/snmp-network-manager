@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.14] - 2026-12-24
+
+### ✨ Added
+- 🗺️ **Media converter paths on the map (`media_converter.py`, `topology.py`, `snmp-network-manager-card.js`)**: when the stored data proves it (matching device areas plus forwarding-table proof that the adapters sit behind one shared switch port), the map draws each media converter segment (such as goCoax coax adapters) as a star from the near-side adapter: the near-side adapter on the switch port, a coax line to each far-side adapter, and each far-side adapter to the switch in its own area, hiding the direct switch-to-switch lines it replaces. Adapters show as their own **Media converter** kind (icon, label, hover, list type, grouped parents, info panel) and are never counted or labelled as switches, routers, gateways, APs or clients. Nothing is stored: the path is computed at map-request time from the last snapshot, so an unclear or incomplete mapping leaves the map exactly as before.
+- 🗺️ **Outage shown along the converter path (`media_converter.py`)**: a room behind a converter shows offline only after its switch's link row has been missing from two successful polls in a row, so a single missed check, a quick switch restart or an unreadable adapter status never takes a room offline. The cut room's coax and switch lines are marked, the failed adapter shows "coax link down" or goes down, and everything below the cut room reads "offline: behind …". A failed switch poll is "unknown" and shows no outage. Clears at the next map fetch once the path is back.
+- ⚙️ **"Draw media converter paths" option (`config_flow.py`)**: options-flow checkbox, default on, that turns the path, the converter kind and the outage overlay off and gives back the map exactly as before.
+
+### 🐛 Fixed
+- 🗺️ **Switch upstream edges from switch status (`topology.py`)**: with a live LLDP parent, `via: ha_switch_status` upstream edges to that switch are dropped instead of kept alongside it.
+- 🗺️ **Wired-tracker historical restore (`topology.py`)**: restored `via: ha_tracker` edges skip the port-validity check, so wired hosts mapped by tracker attributes keep their switch and port across restarts.
+- 🗺️ **Duplicate switch upstream pass removed (`topology.py`)**: the pre-correlation upstream pass is gone; the single post-correlation pass resolves switch parents once device correlation has run.
+
 ## [0.1.13] - 2026-12-23
 
 ### ✨ Added
