@@ -3161,18 +3161,6 @@ class TopologyEngine:
         except Exception as wired_err:
             _LOGGER.error("Error during wired host tracker mapping: %s", wired_err)
 
-        # 5.4 Switch Upstream Fallback: Map switch uplinks via HA switch-status attributes
-        try:
-            edges = apply_switch_upstream_edges(
-                merged_nodes,
-                edges,
-                self.hass.states.async_all(),
-                dev_reg,
-                ent_reg,
-            )
-        except Exception as upstream_err:
-            _LOGGER.error("Error during switch upstream mapping: %s", upstream_err)
-
         # 5.5 AP Uplink/Mesh Overrides: Use _uplink_mac sensors from HA to map AP parent uplinks
         try:
             edges = apply_ap_uplink_overrides(
@@ -3396,7 +3384,7 @@ class TopologyEngine:
         except Exception as wired_err:
             _LOGGER.error("Error during wired host tracker mapping: %s", wired_err)
 
-        # Re-run Switch Upstream Fallback after Step 7.5 device correlation
+        # Single upstream pass: the gateway can't resolve before 7.5, and an earlier edge would be remapped by step 6 anyway.
         try:
             edges = apply_switch_upstream_edges(
                 merged_nodes,
