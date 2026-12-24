@@ -1421,6 +1421,44 @@ def apply_converter_seen_on(merged_nodes, trunk_fdb_hits, converter_macs):
         attrs["converter_seen_on"] = [[s, p, sp] for s, p, sp in ordered[:8]]
 
 
+def update_lldp_absent(edges, lldp_ok, lldp_row_ports, prev):
+    """Count, per stored LLDP edge, successful walks in a row without its row.
+
+    A failed walk keeps the previous count (unknown, never down); a live
+    edge on a port with real LLDP rows resets to 0; anything else adds one
+    (capped at 99). Only real LLDP rows count, so a Pass 3 FDB-derived LLDP
+    edge never resets the count it shares with the real edge.
+    """
+    prev_counts = {}
+    for row in prev or []:
+        try:
+            s, p, n, c = row
+            prev_counts[(s, p, n)] = int(c)
+        except (TypeError, ValueError):
+            continue
+    ok = set(lldp_ok or ())
+    out = {}
+    for e in edges or []:
+        if e.get("kind") != "lldp":
+            continue
+        a = e.get("attrs") or {}
+        if a.get("via") is not None:
+            continue
+        s, n, p = e.get("src"), e.get("dst"), a.get("bridge_port")
+        if not (isinstance(s, str) and s.startswith("device:") and p and n):
+            continue
+        key = (s, p, n)
+        before = prev_counts.get(key, 0)
+        if s not in ok:
+            count = before
+        elif not a.get("is_historical") and (s, p) in lldp_row_ports:
+            count = 0
+        else:
+            count = min(before + 1, 99)
+        out[key] = count
+    return [[s, p, n, c] for (s, p, n), c in sorted(out.items())]
+
+
 def apply_switch_upstream_edges(
     merged_nodes: dict,
     edges: list,
@@ -1975,6 +2013,9 @@ class TopologyEngine:
 
         # Map to track which LLDP neighbor is on which switch port
         port_to_neighbor = {}
+        # Ports with at least one real LLDP row this poll (Pass 3 FDB-derived
+        # LLDP edges never land here, so they can't mask a gone neighbour).
+        lldp_row_ports = set()
 
         # 2. Fetch LLDP and FDB
         for name, client, entry in clients:
@@ -2300,6 +2341,7 @@ class TopologyEngine:
                         baseport_map,
                     )
                     port_to_neighbor[(switch_id, local_port_name)] = rem_node_id
+                    lldp_row_ports.add((switch_id, port_name_val))
 
                     edge_attrs = {
                         "bridge_port": port_name_val,
@@ -3646,9 +3688,23 @@ class TopologyEngine:
             or isinstance((data or {}).get("lldp_rem_chassis"), (list, tuple))
         )
 
+        # Missed-LLDP-row counts survive restarts in the store; a missed
+        # outage is better than a false one, so errors read as "present".
+        try:
+            lldp_absent = update_lldp_absent(
+                edges,
+                lldp_ok,
+                lldp_row_ports,
+                (stored_data.get("last_snapshot") or {}).get("lldp_absent"),
+            )
+        except Exception as absent_err:
+            _LOGGER.error("Error counting missing LLDP rows: %s", absent_err)
+            lldp_absent = []
+
         snapshot = {
             "snapshot_id": f"snap_{int(time.time())}",
             "lldp_ok": lldp_ok,
+            "lldp_absent": lldp_absent,
             "collected_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
             "expires_at": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(time.time() + 300)),
             "ttl_seconds": 300,

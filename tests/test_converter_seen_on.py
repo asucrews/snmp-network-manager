@@ -273,6 +273,137 @@ class TestApplyConverterSeenOn(unittest.TestCase):
         )
 
 
+class TestUpdateLldpAbsent(unittest.TestCase):
+    def _edge(self, src="device:Agg-Switch", dst="device:Edge-Switch",
+              port="Port1", via=None, historical=False):
+        attrs = {"bridge_port": port}
+        if via is not None:
+            attrs["via"] = via
+        if historical:
+            attrs["is_historical"] = True
+        return {"kind": "lldp", "src": src, "dst": dst, "attrs": attrs}
+
+    def test_live_edge_on_row_port_resets(self):
+        out = topology_mod.update_lldp_absent(
+            [self._edge()],
+            ["device:Agg-Switch"],
+            {("device:Agg-Switch", "Port1")},
+            [["device:Agg-Switch", "Port1", "device:Edge-Switch", 1]],
+        )
+        self.assertEqual(
+            out, [["device:Agg-Switch", "Port1", "device:Edge-Switch", 0]]
+        )
+
+    def test_live_edge_without_rows_counts_up(self):
+        # A Pass 3 FDB-derived edge shares the key but adds no row port.
+        out = topology_mod.update_lldp_absent(
+            [self._edge()],
+            ["device:Agg-Switch"],
+            set(),
+            [["device:Agg-Switch", "Port1", "device:Edge-Switch", 1]],
+        )
+        self.assertEqual(
+            out, [["device:Agg-Switch", "Port1", "device:Edge-Switch", 2]]
+        )
+
+    def test_historical_edge_counts_up_despite_rows(self):
+        out = topology_mod.update_lldp_absent(
+            [self._edge(historical=True)],
+            ["device:Agg-Switch"],
+            {("device:Agg-Switch", "Port1")},
+            [["device:Agg-Switch", "Port1", "device:Edge-Switch", 0]],
+        )
+        self.assertEqual(
+            out, [["device:Agg-Switch", "Port1", "device:Edge-Switch", 1]]
+        )
+
+    def test_failed_walk_keeps_count(self):
+        out = topology_mod.update_lldp_absent(
+            [self._edge(historical=True)],
+            [],
+            set(),
+            [["device:Agg-Switch", "Port1", "device:Edge-Switch", 1]],
+        )
+        self.assertEqual(
+            out, [["device:Agg-Switch", "Port1", "device:Edge-Switch", 1]]
+        )
+
+    def test_missing_prev_row_starts_at_zero(self):
+        out = topology_mod.update_lldp_absent(
+            [self._edge()],
+            ["device:Agg-Switch"],
+            set(),
+            [],
+        )
+        self.assertEqual(
+            out, [["device:Agg-Switch", "Port1", "device:Edge-Switch", 1]]
+        )
+
+    def test_count_capped_at_99(self):
+        out = topology_mod.update_lldp_absent(
+            [self._edge(historical=True)],
+            ["device:Agg-Switch"],
+            set(),
+            [["device:Agg-Switch", "Port1", "device:Edge-Switch", 99]],
+        )
+        self.assertEqual(
+            out, [["device:Agg-Switch", "Port1", "device:Edge-Switch", 99]]
+        )
+
+    def test_via_edges_skipped(self):
+        out = topology_mod.update_lldp_absent(
+            [self._edge(via="media_converter")],
+            ["device:Agg-Switch"],
+            set(),
+            [],
+        )
+        self.assertEqual(out, [])
+
+    def test_malformed_prev_ignored(self):
+        out = topology_mod.update_lldp_absent(
+            [self._edge()],
+            ["device:Agg-Switch"],
+            set(),
+            ["bad-row", ["device:Agg-Switch", "Port1"], None,
+             ["device:Agg-Switch", "Port1", "device:Edge-Switch",
+              "not-a-count"]],
+        )
+        self.assertEqual(
+            out, [["device:Agg-Switch", "Port1", "device:Edge-Switch", 1]]
+        )
+
+    def test_edges_without_port_or_device_src_skipped(self):
+        edges = [
+            {"kind": "lldp", "src": "device:Agg-Switch",
+             "dst": "device:Edge-Switch", "attrs": {}},
+            {"kind": "lldp", "src": "endpoint:02:00:00:00:00:A1",
+             "dst": "device:Agg-Switch",
+             "attrs": {"bridge_port": "Port1"}},
+            {"kind": "fdb", "src": "endpoint:02:00:00:00:00:A1",
+             "dst": "device:Agg-Switch",
+             "attrs": {"bridge_port": "Port1"}},
+        ]
+        out = topology_mod.update_lldp_absent(
+            edges, ["device:Agg-Switch"],
+            {("device:Agg-Switch", "Port1")}, [],
+        )
+        self.assertEqual(out, [])
+
+    def test_output_sorted(self):
+        edges = [
+            self._edge(dst="device:Other-Switch"),
+            self._edge(dst="device:Edge-Switch"),
+        ]
+        out = topology_mod.update_lldp_absent(
+            edges, ["device:Agg-Switch"],
+            {("device:Agg-Switch", "Port1")}, [],
+        )
+        self.assertEqual(out, [
+            ["device:Agg-Switch", "Port1", "device:Edge-Switch", 0],
+            ["device:Agg-Switch", "Port1", "device:Other-Switch", 0],
+        ])
+
+
 class TestConverterSeenOnEndToEnd(unittest.TestCase):
     def _run_fetch(self, with_converter_device: bool):
         conn_mac = topology_mod.dr.CONNECTION_NETWORK_MAC
@@ -436,6 +567,10 @@ class TestConverterSeenOnEndToEnd(unittest.TestCase):
             [["device:Agg-Switch", "Port1", 2500]],
         )
         self.assertEqual(snap.get("lldp_ok"), ["device:Agg-Switch"])
+        self.assertEqual(
+            snap.get("lldp_absent"),
+            [["device:Agg-Switch", "Port1", "device:Edge-Switch", 0]],
+        )
 
     def test_stored_edges_identical_without_converter_device(self):
         with_conv = self._run_fetch(with_converter_device=True)
