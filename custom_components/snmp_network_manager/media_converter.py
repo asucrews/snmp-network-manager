@@ -10,6 +10,7 @@ This module imports nothing from Home Assistant so the pure view logic
 stays testable with plain dicts.
 """
 
+import collections.abc
 import re
 
 MEDIA_CONVERTER_DOMAINS = frozenset({"gocoax"})
@@ -32,6 +33,8 @@ def get_media_converter_macs(dev_reg) -> set:
     ``MEDIA_CONVERTER_DOMAINS``. One pass over ``dev_reg.devices``.
     """
     macs: set = set()
+    # Direct iteration: on current HA ``dev_reg.devices`` is a view whose
+    # iteration yields entries, while mapping access on it is deprecated.
     devices = getattr(dev_reg, "devices", None) or []
     for dev in devices:
         identifiers = getattr(dev, "identifiers", None) or []
@@ -64,6 +67,9 @@ def get_media_converter_macs(dev_reg) -> set:
 
 def _iter_devices(dev_reg):
     """Yield device entries from a real or stub device registry."""
+    # Direct iteration: on current HA ``dev_reg.devices`` is a view whose
+    # iteration yields entries, while mapping access on it is deprecated,
+    # so never probe or use it as a mapping here.
     devices = getattr(dev_reg, "devices", None)
     if devices is None:
         return []
@@ -76,24 +82,28 @@ def _entries_for_device(ent_reg, device_id):
     """Return registry entries for a device from a real or stub registry."""
     if ent_reg is None or not device_id:
         return []
-    method = getattr(ent_reg, "async_entries_for_device", None)
-    if callable(method):
+    entities = getattr(ent_reg, "entities", None)
+    if entities is None:
+        return []
+    getter = getattr(entities, "get_entries_for_device_id", None)
+    if callable(getter):
+        # Real EntityRegistryItems path: iterating ``entities`` yields keys,
+        # so the indexed lookup is the only correct one. It excludes disabled
+        # entities by default, which is what the status readers want.
         try:
-            return list(
-                method(device_id, include_disabled_entities=False) or []
-            )
-        except TypeError:
-            try:
-                return list(method(device_id) or [])
-            except Exception:
-                return []
+            return list(getter(device_id) or [])
         except Exception:
             return []
-    found = []
-    for entry in getattr(ent_reg, "entities", None) or []:
-        if getattr(entry, "device_id", None) == device_id:
-            found.append(entry)
-    return found
+    if isinstance(entities, collections.abc.Mapping):
+        values = entities.values()
+    else:
+        values = entities
+    return [
+        entry
+        for entry in values
+        if getattr(entry, "device_id", None) == device_id
+        and not getattr(entry, "disabled_by", None)
+    ]
 
 
 def _device_area(dev) -> str | None:

@@ -1,4 +1,5 @@
 import asyncio
+import collections
 import copy
 import os
 import sys
@@ -327,11 +328,14 @@ class _FakeState:
 
 
 class _FakeEntry:
-    def __init__(self, entity_id, device_id, platform, unique_id):
+    def __init__(
+        self, entity_id, device_id, platform, unique_id, disabled_by=None
+    ):
         self.entity_id = entity_id
         self.device_id = device_id
         self.platform = platform
         self.unique_id = unique_id
+        self.disabled_by = disabled_by
 
 
 class _FakeDevice:
@@ -589,12 +593,22 @@ class TestMapping(unittest.TestCase):
             self.assertNotIn("media_converter", node.get("attrs", {}))
 
     def test_input_not_mutated(self):
-        snapshot, inputs = make_fixture(live_b=False, live_c=False)
+        # Outage case: the view rewrites converter and room nodes and edge
+        # attrs, so shared nested dicts would leak into the input.
+        snapshot, inputs = make_fixture(
+            live_b=False, live_c=False,
+            a0_status=DARK, f1_status=DARK, f2_status=DARK,
+        )
         before_snapshot = copy.deepcopy(snapshot)
         before_inputs = copy.deepcopy(inputs)
-        media_converter.build_view(snapshot, inputs, True)
+        out = media_converter.build_view(snapshot, inputs, True)
         self.assertEqual(snapshot, before_snapshot)
         self.assertEqual(inputs, before_inputs)
+        # Every node dict the view changed is a copy: writing through the
+        # output must not leak back into the input.
+        out["graph"]["nodes"][A0_ID]["attrs"]["state"] = "tampered"
+        out["graph"]["nodes"][SW_B]["attrs"]["state"] = "tampered"
+        self.assertEqual(snapshot, before_snapshot)
 
 
 def down_nodes(out):
@@ -986,17 +1000,58 @@ class TestReadGocoaxStatus(unittest.TestCase):
         self.assertEqual(status["peers"], {"0000C2"})
 
 
-class _FakeEntityRegistry:
-    def __init__(self, entities):
-        self.entities = list(entities)
+class _RealisticEntityItems(collections.UserDict):
+    """Mimics EntityRegistryItems: iterating yields keys, not entries."""
 
-    def async_entries_for_device(self, device_id, include_disabled_entities=False):
-        return [e for e in self.entities if e.device_id == device_id]
+    def get_entries_for_device_id(
+        self, device_id, include_disabled_entities=False
+    ):
+        found = []
+        for entry in self.data.values():
+            if getattr(entry, "device_id", None) != device_id:
+                continue
+            if (
+                getattr(entry, "disabled_by", None)
+                and not include_disabled_entities
+            ):
+                continue
+            found.append(entry)
+        return found
+
+
+class _PlainEntityItems(collections.UserDict):
+    """Mapping-shaped entities without the indexed lookup."""
+
+
+class _StrictDevices:
+    """Mimics the live devices view: iteration yields entries.
+
+    Any mapping-style access raises, like the deprecated container
+    methods do for core code on current HA.
+    """
+
+    def __init__(self, entries):
+        self._entries = list(entries)
+
+    def __iter__(self):
+        return iter(self._entries)
+
+    def __len__(self):
+        return len(self._entries)
+
+    def __getitem__(self, key):
+        raise AssertionError("mapping-style access is deprecated")
+
+    def values(self):
+        raise AssertionError("mapping-style access is deprecated")
+
+    def get(self, *args, **kwargs):
+        raise AssertionError("mapping-style access is deprecated")
 
 
 class TestCollectInputs(unittest.TestCase):
     def _registries(self):
-        dev_reg = SimpleNamespace(devices=[
+        dev_reg = SimpleNamespace(devices=_StrictDevices([
             _FakeDevice(
                 "dev_a0", "Near Adapter",
                 {("mac", "02:00:00:00:00:a0")},
@@ -1021,13 +1076,16 @@ class TestCollectInputs(unittest.TestCase):
                 {("other_domain", "zz")},
                 area_id="area_b",
             ),
-        ])
-        ent_reg = _FakeEntityRegistry([
-            _FakeEntry(
+        ]))
+        by_id = {
+            "sensor.near_link_status": _FakeEntry(
                 "sensor.near_link_status", "dev_a0", "gocoax",
                 "aa1122334455_link_status",
             ),
-        ])
+        }
+        ent_reg = SimpleNamespace(
+            entities=_RealisticEntityItems(by_id)
+        )
         return dev_reg, ent_reg
 
     def test_detection_and_status(self):
@@ -1085,6 +1143,193 @@ class TestCollectInputs(unittest.TestCase):
             inputs["converters"][A0N]["status"],
             {"readable": False, "link": False, "peers": set(), "peer_rates": {}},
         )
+
+
+class TestEntriesForDevice(unittest.TestCase):
+    def _by_id(self):
+        return {
+            "sensor.a_link_status": _FakeEntry(
+                "sensor.a_link_status", "dev_a0", "gocoax",
+                "aa1122334455_link_status",
+            ),
+            "sensor.a_phy": _FakeEntry(
+                "sensor.a_phy", "dev_a0", "gocoax",
+                "aa1122334455_phy_tx_0000B1",
+            ),
+            "sensor.a_disabled": _FakeEntry(
+                "sensor.a_disabled", "dev_a0", "gocoax",
+                "aa1122334455_phy_tx_0000C2",
+                disabled_by="user",
+            ),
+            "sensor.b_link_status": _FakeEntry(
+                "sensor.b_link_status", "dev_b", "gocoax",
+                "bb1122334455_link_status",
+            ),
+        }
+
+    def test_indexed_lookup(self):
+        ent_reg = SimpleNamespace(
+            entities=_RealisticEntityItems(self._by_id())
+        )
+        found = media_converter._entries_for_device(ent_reg, "dev_a0")
+        self.assertEqual(
+            {e.entity_id for e in found},
+            {"sensor.a_link_status", "sensor.a_phy"},
+        )
+
+    def test_mapping_fallback_without_index(self):
+        ent_reg = SimpleNamespace(
+            entities=_PlainEntityItems(self._by_id())
+        )
+        found = media_converter._entries_for_device(ent_reg, "dev_a0")
+        self.assertEqual(
+            {e.entity_id for e in found},
+            {"sensor.a_link_status", "sensor.a_phy"},
+        )
+
+    def test_list_stub_fallback(self):
+        ent_reg = SimpleNamespace(
+            entities=list(self._by_id().values())
+        )
+        found = media_converter._entries_for_device(ent_reg, "dev_a0")
+        self.assertEqual(
+            {e.entity_id for e in found},
+            {
+                "sensor.a_link_status",
+                "sensor.a_phy",
+            },
+        )
+
+    def test_missing_registry_or_device(self):
+        by_id = self._by_id()
+        ent_reg = SimpleNamespace(
+            entities=_RealisticEntityItems(by_id)
+        )
+        self.assertEqual(
+            media_converter._entries_for_device(None, "dev_a0"), []
+        )
+        self.assertEqual(
+            media_converter._entries_for_device(ent_reg, None), []
+        )
+        self.assertEqual(
+            media_converter._entries_for_device(ent_reg, "nope"), []
+        )
+        self.assertEqual(
+            media_converter._entries_for_device(
+                SimpleNamespace(), "dev_a0"
+            ),
+            [],
+        )
+
+
+class TestRealisticRegistryPath(unittest.TestCase):
+    """collect_inputs + build_view through live-shaped registries."""
+
+    CONVERTERS = (
+        ("dev_a0", "Near Adapter", "02:00:00:00:00:a0", "area_a"),
+        ("dev_f1", "Far One Adapter", "02:00:00:00:00:b1", "area_b"),
+        ("dev_f2", "Far Two Adapter", "02:00:00:00:00:c2", "area_c"),
+    )
+
+    def _registries(self, healthy=True):
+        devices = []
+        by_id = {}
+        states = []
+        for dev_id, name, mac, area in self.CONVERTERS:
+            devices.append(_FakeDevice(
+                dev_id, name,
+                {("mac", mac)},
+                {("gocoax", "placeholder")},
+                area_id=area,
+            ))
+            link_id = f"sensor.{dev_id}_link_status"
+            by_id[link_id] = _FakeEntry(
+                link_id, dev_id, "gocoax", "placeholder_link_status"
+            )
+            states.append(_FakeState(link_id, "on" if healthy else "unavailable"))
+        mac_peer = {
+            "dev_a0": (["0000B1", "0000C2"], ["3526", "3482"]),
+            "dev_f1": (["0000A0"], ["3526"]),
+            "dev_f2": (["0000A0"], ["3482"]),
+        }
+        for dev_id, (suffixes, rates) in mac_peer.items():
+            for suffix, rate in zip(suffixes, rates):
+                entity_id = f"sensor.{dev_id}_phy_tx_{suffix.lower()}"
+                by_id[entity_id] = _FakeEntry(
+                    entity_id, dev_id, "gocoax",
+                    f"placeholder_phy_tx_{suffix}",
+                )
+                states.append(_FakeState(
+                    entity_id, rate if healthy else "unavailable"
+                ))
+        for sw, area in (("switch_a", "area_a"), ("switch_b", "area_b"),
+                         ("switch_c", "area_c")):
+            devices.append(_FakeDevice(
+                f"owner_{sw}", sw, set(), set(), area_id=area,
+            ))
+            devices.append(_FakeDevice(
+                f"ssm_{sw}", sw, set(),
+                {("snmp_switch_manager", "placeholder")},
+                area_id=area,
+            ))
+        dev_reg = SimpleNamespace(devices=_StrictDevices(devices))
+        ent_reg = SimpleNamespace(
+            entities=_RealisticEntityItems(by_id)
+        )
+        hass = SimpleNamespace(
+            states=SimpleNamespace(async_all=lambda: list(states))
+        )
+        return hass, dev_reg, ent_reg
+
+    def _snapshot(self, live_b=True, live_c=True, switch_b_state="up",
+                  switch_c_state="up"):
+        snapshot, _inputs = make_fixture(
+            live_b=live_b, live_c=live_c,
+            switch_b_state=switch_b_state, switch_c_state=switch_c_state,
+        )
+        snapshot["graph"]["nodes"][SW_A]["attrs"]["device_id"] = (
+            "owner_switch_a"
+        )
+        snapshot["graph"]["nodes"][SW_B]["attrs"]["device_id"] = (
+            "owner_switch_b"
+        )
+        snapshot["graph"]["nodes"][SW_C]["attrs"]["device_id"] = (
+            "owner_switch_c"
+        )
+        return snapshot
+
+    def test_row06_switch_off_adapter_fine(self):
+        hass, dev_reg, ent_reg = self._registries()
+        snapshot = self._snapshot(live_b=False, switch_b_state="down")
+        inputs = media_converter.collect_inputs(
+            hass, dev_reg, ent_reg, snapshot
+        )
+        for norm in (A0N, F1N, F2N):
+            self.assertTrue(
+                inputs["converters"][norm]["status"]["readable"], norm
+            )
+        out = media_converter.build_view(snapshot, inputs, True)
+        self.assertEqual(down_nodes(out), {SW_B})
+        self.assertEqual(path_down_edges(out), set())
+        self.assertEqual(notes(out), {})
+
+    def test_row12_both_switches_off_adapters_fine(self):
+        hass, dev_reg, ent_reg = self._registries()
+        snapshot = self._snapshot(
+            live_b=False, live_c=False,
+            switch_b_state="down", switch_c_state="down",
+        )
+        inputs = media_converter.collect_inputs(
+            hass, dev_reg, ent_reg, snapshot
+        )
+        for norm in (A0N, F1N, F2N):
+            self.assertTrue(
+                inputs["converters"][norm]["status"]["readable"], norm
+            )
+        out = media_converter.build_view(snapshot, inputs, True)
+        self.assertEqual(down_nodes(out), {SW_B, SW_C})
+        self.assertEqual(path_down_edges(out), set())
+        self.assertEqual(notes(out), {})
 
 
 class _FakeVol:
