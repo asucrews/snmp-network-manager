@@ -2090,7 +2090,21 @@ class SnmpNetworkManagerCard extends HTMLElement {
         // parametric-build slots.
         if (hit.pos) {
           const built = ids.map((id, k) => [best.C.X[k], best.C.Y[k]]);
+          // CP3 r5: a joining leaf changes its arc's membership: the stored
+          // arc was spread for the old count and collides with the extra dot
+          // (spacing/bounds dirt on an otherwise fine chain). Leaves sharing
+          // an arc with a joining leaf keep the fresh re-spread; everything
+          // else restores by id, so the rigid core heals exactly and churn
+          // keeps reusing.
+          const changed = new Set();
           ids.forEach((id, k) => {
+            const p = best.C.PID[k];
+            if (!hit.pos[id] && leaf[k] && p >= 0) changed.add(p);
+          });
+          const skip = new Set();
+          if (changed.size) ids.forEach((id, k) => { if (leaf[k] && changed.has(best.C.PID[k])) skip.add(id); });
+          ids.forEach((id, k) => {
+            if (skip.has(id)) return;
             const p = hit.pos[id];
             if (p && Number.isFinite(p[0]) && Number.isFinite(p[1])) { best.C.X[k] = p[0]; best.C.Y[k] = p[1]; }
           });
