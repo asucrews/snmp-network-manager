@@ -295,6 +295,42 @@ def _is_live(edge) -> bool:
     return not _edge_attrs(edge).get("is_historical")
 
 
+def _is_number(value) -> bool:
+    # Bools are ints in Python, so they are rejected explicitly: a stamp
+    # is a float timestamp, never True/False.
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _converter_fresh(stored_nodes, nid, switch_id, port) -> bool:
+    """True when the converter was last seen on this trunk after any move.
+
+    A fresh trunk sighting outranks older historical parent edges, so the
+    path comes back after a cable move. Every condition must hold: the
+    rows name this trunk, ``converter_seen_at`` is a number, and
+    ``converter_elsewhere_at`` is missing or older (strict). A store from
+    before the stamps existed is never fresh: the 0.1.15 rule applies.
+    """
+    attrs = ((stored_nodes.get(nid) or {}).get("attrs", {}) or {})
+    seen_on = attrs.get("converter_seen_on") or []
+    if not isinstance(seen_on, list) or not any(
+        isinstance(hit, (list, tuple))
+        and len(hit) >= 2
+        and hit[0] == switch_id
+        and hit[1] == port
+        for hit in seen_on
+    ):
+        return False
+    seen_at = attrs.get("converter_seen_at")
+    if not _is_number(seen_at):
+        return False
+    elsewhere_at = attrs.get("converter_elsewhere_at")
+    if elsewhere_at is None:
+        return True
+    if not _is_number(elsewhere_at):
+        return False
+    return elsewhere_at < seen_at
+
+
 def _status_of(converters, norm) -> dict:
     info = (converters or {}).get(norm) or {}
     status = info.get("status") or {}
@@ -421,7 +457,20 @@ def build_view(snapshot, inputs, enabled):
             parents = stored_parents(nid)
             own = [e for e in parents if own_trunk_edge(e, nid, switch_id, port)]
             if len(own) != len(parents):
-                continue
+                # A historical non-own parent edge is outranked when this
+                # trunk sighting is fresher (a cable move since). A live
+                # one still disqualifies: the FDB sees the converter
+                # somewhere else right now, so drawing nothing is safer.
+                fresh = _converter_fresh(stored_nodes, nid, switch_id, port)
+                outranked = True
+                for parent in parents:
+                    if own_trunk_edge(parent, nid, switch_id, port):
+                        continue
+                    if _is_live(parent) or not fresh:
+                        outranked = False
+                        break
+                if not outranked:
+                    continue
             if not own and not any(
                 list(hit)[:2] == [switch_id, port] for hit in seen_on
             ):
@@ -464,12 +513,35 @@ def build_view(snapshot, inputs, enabled):
         if not pairs:
             continue
         seg_nids = {node_by_mac[m] for m in [near_mac, *pairs]}
+
+        def outranked(edge, nid):
+            # The view twin of the membership rule: a historical parent
+            # edge of this member, outranked there, must not show up as
+            # a second parent on the card either. Unpaired members keep
+            # their edges, and so does every other node.
+            kind = edge.get("kind")
+            if kind == "fdb":
+                if edge.get("src") != nid:
+                    return False
+            elif kind == "lldp":
+                if edge.get("dst") != nid:
+                    return False
+            else:
+                return False
+            if _is_live(edge):
+                return False
+            if own_trunk_edge(edge, nid, switch_id, port):
+                return False
+            return _converter_fresh(stored_nodes, nid, switch_id, port)
+
         for index, edge in enumerate(stored_edges):
             if edge in trunks[(switch_id, port)] and edge.get("dst") in {
                 e.get("dst") for e in pairs.values()
             }:
                 drop_indices.add(index)
             elif any(own_trunk_edge(edge, n, switch_id, port) for n in seg_nids):
+                drop_indices.add(index)
+            elif any(outranked(edge, n) for n in seg_nids):
                 drop_indices.add(index)
         seen_hits = [
             list(hit)
@@ -625,16 +697,39 @@ def build_view(snapshot, inputs, enabled):
         output_edges = [
             e for i, e in enumerate(stored_edges) if i not in drop_indices
         ] + added_edges
+        # The outage walk must never climb back above the shared
+        # switch: a cut room can report an LLDP neighbour up there, and
+        # marking it would take the upstream network (and the other rooms)
+        # offline too. The shared switch, its output-tree ancestors and
+        # this segment's converters are off limits; their subtrees keep
+        # their own states.
+        climb_guard = set(seg_nids) | {switch_id}
+        frontier = [switch_id]
+        while frontier:
+            current = frontier.pop()
+            for edge in output_edges:
+                parent = None
+                if edge.get("kind") == "fdb" and edge.get("src") == current:
+                    parent = edge.get("dst")
+                elif edge.get("kind") == "lldp" and edge.get("dst") == current:
+                    parent = edge.get("src")
+                if parent and parent not in climb_guard:
+                    climb_guard.add(parent)
+                    frontier.append(parent)
         for dst, cause in cut.items():
             cause_name = (
                 new_nodes[node_by_mac[cause]]["attrs"].get("name")
                 or node_by_mac[cause]
             )
+            # The cut room itself is the outage even when its own
+            # upward edge put it in the guard; the guard stops what the
+            # walk reaches past it.
+            guarded = climb_guard - {dst}
             queue = [dst]
             visited = set()
             while queue:
                 current = queue.pop(0)
-                if current in visited:
+                if current in visited or current in guarded:
                     continue
                 visited.add(current)
                 if current in new_nodes:

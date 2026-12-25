@@ -801,6 +801,218 @@ class TestMapping(unittest.TestCase):
         self.assertEqual(snapshot, before_snapshot)
 
 
+def via_edges(out):
+    return {
+        (e.get("kind"), e.get("src"), e.get("dst"))
+        for e in out["graph"]["edges"]
+        if (e.get("attrs", {}) or {}).get("via") == "media_converter"
+    }
+
+
+def direct_room_lines(out):
+    return sorted(
+        e.get("dst")
+        for e in out["graph"]["edges"]
+        if e.get("kind") == "lldp"
+        and e.get("src") == SW_A
+        and e.get("dst") in (SW_B, SW_C)
+        and not (e.get("attrs", {}) or {}).get("via")
+    )
+
+
+class TestFreshTrunkSighting(unittest.TestCase):
+    """A fresh trunk sighting outranks older historical parent edges."""
+
+    def _stamped(self, **kwargs):
+        snapshot, inputs = make_fixture(**kwargs)
+        for nid in (A0_ID, F1_ID, F2_ID):
+            snapshot["graph"]["nodes"][nid]["attrs"][
+                "converter_seen_at"
+            ] = 200.0
+        return snapshot, inputs
+
+    def _old_edge_fixture(self, live, kind="fdb"):
+        snapshot, inputs = self._stamped()
+        attrs = {"bridge_port": "Port9"}
+        if not live:
+            attrs["is_historical"] = True
+        edge = {"kind": kind, "attrs": attrs}
+        if kind == "fdb":
+            edge.update({"src": A0_ID, "dst": SW_B})
+        else:
+            edge.update({"src": SW_B, "dst": A0_ID})
+        snapshot["graph"]["edges"].append(edge)
+        return snapshot, inputs
+
+    def test_historical_fdb_edge_outranked_when_fresh(self):
+        out = media_converter.build_view(
+            *self._old_edge_fixture(False), True
+        )
+        self.assertTrue(via_edges(out))
+        self.assertEqual(direct_room_lines(out), [])
+        self.assertEqual(
+            [
+                e for e in out["graph"]["edges"]
+                if e.get("src") == A0_ID and e.get("dst") == SW_B
+                and not (e.get("attrs", {}) or {}).get("via")
+            ],
+            [],
+        )
+
+    def test_historical_lldp_edge_outranked_when_fresh(self):
+        out = media_converter.build_view(
+            *self._old_edge_fixture(False, kind="lldp"), True
+        )
+        self.assertTrue(via_edges(out))
+        self.assertEqual(direct_room_lines(out), [])
+        self.assertEqual(
+            [
+                e for e in out["graph"]["edges"]
+                if e.get("src") == SW_B and e.get("dst") == A0_ID
+            ],
+            [],
+        )
+
+    def test_live_non_own_edge_still_disqualifies(self):
+        out = media_converter.build_view(
+            *self._old_edge_fixture(True), True
+        )
+        self.assertEqual(via_edges(out), set())
+        self.assertEqual(direct_room_lines(out), [SW_B, SW_C])
+
+    def test_missing_stamps_fall_back(self):
+        # A store from before the stamps existed keeps the 0.1.15 rule.
+        snapshot, inputs = make_fixture()
+        snapshot["graph"]["edges"].append({
+            "kind": "fdb",
+            "src": A0_ID,
+            "dst": SW_B,
+            "attrs": {"bridge_port": "Port9", "is_historical": True},
+        })
+        out = media_converter.build_view(snapshot, inputs, True)
+        self.assertEqual(via_edges(out), set())
+        self.assertEqual(direct_room_lines(out), [SW_B, SW_C])
+
+    def test_string_or_bool_stamp_not_fresh(self):
+        for bad in ("200.0", True):
+            snapshot, inputs = self._old_edge_fixture(False)
+            snapshot["graph"]["nodes"][A0_ID]["attrs"][
+                "converter_seen_at"
+            ] = bad
+            out = media_converter.build_view(snapshot, inputs, True)
+            self.assertEqual(via_edges(out), set())
+            self.assertEqual(direct_room_lines(out), [SW_B, SW_C])
+
+    def test_elsewhere_equal_or_newer_not_fresh(self):
+        for elsewhere in (200.0, 300.0, "older", True):
+            snapshot, inputs = self._old_edge_fixture(False)
+            snapshot["graph"]["nodes"][A0_ID]["attrs"][
+                "converter_elsewhere_at"
+            ] = elsewhere
+            out = media_converter.build_view(snapshot, inputs, True)
+            self.assertEqual(via_edges(out), set())
+            self.assertEqual(direct_room_lines(out), [SW_B, SW_C])
+
+    def test_elsewhere_older_is_fresh(self):
+        snapshot, inputs = self._old_edge_fixture(False)
+        snapshot["graph"]["nodes"][A0_ID]["attrs"][
+            "converter_elsewhere_at"
+        ] = 100.0
+        out = media_converter.build_view(snapshot, inputs, True)
+        self.assertTrue(via_edges(out))
+        self.assertEqual(direct_room_lines(out), [])
+
+    def test_unpaired_outranked_member_keeps_edges(self):
+        # A member that pairs with no room is not part of the segment,
+        # so its own old edge stays exactly as stored.
+        f3_mac = "02:00:00:00:00:D3"
+        f3_id = "endpoint:02:00:00:00:00:D3"
+        f3_norm = "0200000000D3"
+        snapshot, inputs = self._stamped(extra_converters={
+            f3_norm: {
+                "device_id": "dev_f3",
+                "area_id": "area_nowhere",
+                "domain": "gocoax",
+                "status": copy.deepcopy(DARK),
+            },
+        })
+        snapshot["graph"]["nodes"][f3_id] = {
+            "kind": "endpoint",
+            "attrs": {
+                "mac": f3_mac,
+                "name": "Far Three Adapter",
+                "state": "up",
+                "converter_seen_on": [[SW_A, "Port1", 2500]],
+                "converter_seen_at": 200.0,
+            },
+        }
+        old_edge = {
+            "kind": "fdb",
+            "src": f3_id,
+            "dst": SW_B,
+            "attrs": {"bridge_port": "Port9", "is_historical": True},
+        }
+        snapshot["graph"]["edges"].append(old_edge)
+        out = media_converter.build_view(snapshot, inputs, True)
+        self.assertTrue(via_edges(out))
+        self.assertIn(edge_key(old_edge), edge_keys(out["graph"]["edges"]))
+
+    def test_outranked_draw_does_not_mutate_input(self):
+        snapshot, inputs = self._old_edge_fixture(False)
+        before_snapshot = copy.deepcopy(snapshot)
+        before_inputs = copy.deepcopy(inputs)
+        media_converter.build_view(snapshot, inputs, True)
+        self.assertEqual(snapshot, before_snapshot)
+        self.assertEqual(inputs, before_inputs)
+
+    def test_cut_room_uplink_edge_does_not_climb(self):
+        # The cut room reports an LLDP neighbour above the shared
+        # switch; the outage walk must stop instead of taking the
+        # upstream network (and the other room) offline too.
+        sw_p = "device:switch_p"
+        snapshot, inputs = make_fixture(
+            live_b=False,
+            a0_status=DARK,
+            f1_status=DARK,
+            f2_status=DARK,
+            f2_area="area_nowhere",
+        )
+        snapshot["graph"]["nodes"][sw_p] = {
+            "kind": "device", "attrs": {"name": "switch_p", "state": "up"},
+        }
+        snapshot["graph"]["edges"].extend([
+            {
+                "kind": "lldp",
+                "src": SW_B,
+                "dst": sw_p,
+                "attrs": {"bridge_port": "Port9", "port_name": "Port9"},
+            },
+            {
+                "kind": "lldp",
+                "src": sw_p,
+                "dst": SW_A,
+                "attrs": {"bridge_port": "Port0", "port_name": "Port0"},
+            },
+        ])
+        out = media_converter.build_view(snapshot, inputs, True)
+        self.assertIn((SW_B, sw_p), {
+            (e.get("src"), e.get("dst")) for e in out["graph"]["edges"]
+        })
+        down = down_nodes(out)
+        self.assertIn(SW_B, down)
+        # Nothing above the shared switch goes down: its parent, itself
+        # and the other room (which kept its direct line) stay up.
+        for nid in (sw_p, SW_A, SW_C, CLIENT_C):
+            self.assertNotIn(nid, down)
+            self.assertIsNone(
+                out["graph"]["nodes"][nid]["attrs"].get("path_note")
+            )
+        self.assertEqual(
+            out["graph"]["nodes"][SW_B]["attrs"].get("path_note"),
+            "offline: behind Near Adapter",
+        )
+
+
 def down_nodes(out):
     return {
         nid
