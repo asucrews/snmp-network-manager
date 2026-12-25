@@ -438,6 +438,26 @@ class SnmpNetworkManagerCard extends HTMLElement {
     }
   }
 
+  // Apply saved positions for a custom layout; returns the placed saved ids.
+  _applySavedPositions(savedLayout) {
+    const savedIds = new Set();
+    Object.entries(savedLayout).forEach(([id, pos]) => {
+      if (this._nodes[id] && pos && typeof pos === 'object') {
+        const hasX = pos.x !== null && pos.x !== undefined && pos.x !== '';
+        const hasY = pos.y !== null && pos.y !== undefined && pos.y !== '';
+        const x = hasX ? Number(pos.x) : NaN;
+        const y = hasY ? Number(pos.y) : NaN;
+        if (Number.isFinite(x) && Number.isFinite(y)) {
+          this._nodes[id].x = x;
+          this._nodes[id].y = y;
+          delete this._nodes[id].labelSide;
+          savedIds.add(id);
+        }
+      }
+    });
+    return savedIds;
+  }
+
   _calculateLayout(newNodes, newEdges, isResize = false) {
     const allLayouts = { ...this._config?.layouts, ...this._customLayouts };
     const savedLayoutObj = allLayouts[this._layoutMode] || {};
@@ -449,6 +469,11 @@ class SnmpNetworkManagerCard extends HTMLElement {
     const fill = this._config.fill !== false;
     const width = fill ? this._width : safeDimension(this._config.width, 1000);
     const height = fill ? this._height : safeDimension(this._config.height, 600);
+
+    // Phone labels follow the current map width in every mode (the placer used
+    // to be the only writer, so concentric/grid/force kept the last clustered
+    // run's width); the placer only reads it.
+    this._narrowMap = width < 420;
 
     const isCustom = !['clustered', 'concentric', 'force', 'grid'].includes(this._layoutMode);
     const layoutToRun = isCustom ? baseLayout : this._layoutMode;
@@ -471,29 +496,20 @@ class SnmpNetworkManagerCard extends HTMLElement {
     }
     
     // Apply saved positions
-    const savedIds = new Set();
     if (isCustom) {
-      Object.entries(savedLayout).forEach(([id, pos]) => {
-        if (this._nodes[id] && pos && typeof pos === 'object') {
-          const hasX = pos.x !== null && pos.x !== undefined && pos.x !== '';
-          const hasY = pos.y !== null && pos.y !== undefined && pos.y !== '';
-          const x = hasX ? Number(pos.x) : NaN;
-          const y = hasY ? Number(pos.y) : NaN;
-          if (Number.isFinite(x) && Number.isFinite(y)) {
-            this._nodes[id].x = x;
-            this._nodes[id].y = y;
-            delete this._nodes[id].labelSide;
-            savedIds.add(id);
-          }
-        }
-      });
+      const savedIds = this._applySavedPositions(savedLayout);
       const ctx = layoutToRun === 'clustered' ? this._segCtx : null;
       if (ctx && savedIds.size > 0) {
         const inSeg = new Set();
         const walk = (id) => { if (inSeg.has(id)) return; inSeg.add(id); (ctx.adj[id] || []).forEach(walk); };
         ctx.roots.forEach(walk);
         if ([...inSeg].some(id => this._nodes[id] && !savedIds.has(id))) {
-          this._placeConverterSegments(ctx.roots, ctx.adj, ctx.width, ctx.height, ctx.rawNodes, savedIds);
+          if (!this._placeSegmentsOrFallback(ctx.roots, ctx.adj, ctx.width, ctx.height, ctx.rawNodes, savedIds)) {
+            // The placer failed: plain clustered layout, then saved positions again.
+            this._calculateClusteredLayout(newNodes, newEdges, ctx.width, ctx.height, true);
+            this._segCtx = null;
+            this._applySavedPositions(savedLayout);
+          }
         }
       }
     }
@@ -745,7 +761,7 @@ class SnmpNetworkManagerCard extends HTMLElement {
     });
   }
 
-  _calculateClusteredLayout(newNodes, newEdges, width, height) {
+  _calculateClusteredLayout(newNodes, newEdges, width, height, skipSegments = false) {
     const center_x = width / 2;
     const center_y = height / 2;
     const aspectRatio = width / height;
@@ -828,9 +844,10 @@ class SnmpNetworkManagerCard extends HTMLElement {
     
     // Converter segments: a media converter whose tree parent is not a converter starts a
     // segment. Its subtree is placed by _placeConverterSegments after the normal layout,
-    // so the path reads as one chain into free space. Empty without converters.
+    // so the path reads as one chain into free space. Empty without converters (or when
+    // the placer already failed for this layout: skipSegments, plain tree placement).
     const segRoots = new Set();
-    Object.keys(newNodes).forEach(id => {
+    if (!skipSegments) Object.keys(newNodes).forEach(id => {
       const p = newNodes[id].parentId;
       if (visited.has(id) && isMediaConverter(newNodes[id]) && p && (adj[p] || []).includes(id) &&
           !isMediaConverter(newNodes[p])) {
@@ -1052,8 +1069,10 @@ class SnmpNetworkManagerCard extends HTMLElement {
     // Kept for a custom layout: segment nodes without a saved position are placed again
     // around the saved ones (see _calculateLayout).
     this._segCtx = segRoots.size > 0 ? { roots: [...segRoots], adj, rawNodes: newNodes, width, height } : null;
-    if (segRoots.size > 0) {
-      this._placeConverterSegments([...segRoots], adj, width, height, newNodes);
+    if (segRoots.size > 0 && !this._placeSegmentsOrFallback([...segRoots], adj, width, height, newNodes)) {
+      // The placer failed: plain clustered layout, converters as ordinary tree nodes.
+      this._segCtx = null;
+      this._calculateClusteredLayout(newNodes, newEdges, width, height, true);
     }
   }
 
@@ -1172,6 +1191,32 @@ class SnmpNetworkManagerCard extends HTMLElement {
       `<tspan x="${x}" y="${y0 + i * 13}"${sub && i > 0 && i === lines.length - 1 ? ' class="label-sub"' : ''}>${esc(t)}</tspan>`).join('')}</text>`;
   }
 
+  // Run the converter path placer; on any error warn once per card (naming the
+  // failed key) and remember the key in _segFailed (cleared on page reload), and
+  // report failure so the caller falls back to the plain clustered layout. A
+  // remembered key skips the placer, so a data-specific error neither loops nor
+  // logs every poll.
+  _placeSegmentsOrFallback(segRoots, adj, width, height, rawNodes, fixed = null) {
+    const key = [...segRoots].sort().join(',') + '|' + Math.round(width) + 'x' +
+      Math.round(height) + (fixed ? '|F' + fixed.size : '');
+    if (!this._segFailed) this._segFailed = new Set();
+    if (this._segFailed.has(key)) return false;
+    try {
+      this._placeConverterSegments(segRoots, adj, width, height, rawNodes, fixed);
+      return true;
+    } catch (err) {
+      // One warning per card (naming the failed key); every failed key is
+      // remembered, so a repeated poll neither loops nor logs again.
+      const first = this._segFailed.size === 0;
+      this._segFailed.add(key);
+      if (first) {
+        console.warn('[SNMP Network Map] converter path placement failed, using plain layout (key ' +
+          key + '):', (err && err.message) || err);
+      }
+      return false;
+    }
+  }
+
   // Place each converter segment (a converter subtree hanging from a non-converter node S) as
   // one chain with a fork: S -> near converter -> far converters -> their switches -> their
   // clients, each hop farther from S. S's own leaf clients go on an arc around S, clear of the
@@ -1196,7 +1241,8 @@ class SnmpNetworkManagerCard extends HTMLElement {
     const epLabels = epMode === 'always' || (epMode === 'auto' && epCount <= 40);
     const hasLabel = (n) => n.kind === 'device' || isMediaConverter(n) || epLabels;
     const narrow = width < 600;
-    this._narrowMap = width < 420;  // phone: converter labels drop the "media converter" line
+    // this._narrowMap is set by the layout dispatcher so every mode reads the
+    // current width; the placer only reads it here.
     // The first 8 sides are the normal search's; the strict pass also uses the other 8 (above
     // or below flush to one side, left or right raised or lowered by half the label).
     const SIDES = ['right', 'left', 'below', 'above', 'ne', 'se', 'nw', 'sw',
@@ -1551,8 +1597,20 @@ class SnmpNetworkManagerCard extends HTMLElement {
       // within 1000 of its score when chosen. A node landing on the path costs 1500+, so that
       // searches again; jitter, client churn, counts, asleep/away and outages never do.
       const pathIds = ids.filter((id, k) => k === 0 || !leaf[k]);
+      // The key carries the path nodes' drawn label lines (converters' area
+      // names, room switches' names), so an area rename re-places the path.
+      // Clients, counts and states stay out of it.
+      const labelKey = pathIds.map((id) => {
+        const n = raw(id);
+        if (isMediaConverter(n)) {
+          const dev = this._hass?.devices?.[n.attrs?.device_id];
+          const area = dev?.area_id ? this._hass?.areas?.[dev.area_id]?.name : null;
+          return area || nameOf(id);
+        }
+        return nameOf(id);
+      }).join('\n');
       const cacheKey = [a0, Math.round(width), Math.round(height), epLabels ? 1 : 0, pathIds.join(','),
-        fixed ? `F${fixed.size}:${Math.round(S.x)},${Math.round(S.y)}` : ''].join('|');
+        labelKey, fixed ? `F${fixed.size}:${Math.round(S.x)},${Math.round(S.y)}` : ''].join('|');
       if (!this._segCache) this._segCache = new Map();
       const cached = this._segCache.get(cacheKey);
       // S's step is kept as a fixed direction on the map (like theta), not relative to
