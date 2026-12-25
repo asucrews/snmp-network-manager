@@ -2199,9 +2199,11 @@ class TopologyEngine:
             # Check if this switch/device is actually a gateway dynamically
             is_gateway = False
             try:
-                # Check 1: Check client name
-                name_lower = str(name).lower()
-                if "gateway" in name_lower or "router" in name_lower or "firewall" in name_lower:
+                # Check 1: client name. Gateway words match as whole words only:
+                # the brand "Firewalla" contains "firewall" but is not a gateway
+                # by name. (Whether is_ap beats the name match is decided by the
+                # card; here the name rule only decides this flag.)
+                if get_name_words(name) & {"gateway", "router", "firewall"}:
                     is_gateway = True
                     
                 # Check 2: SNMP SysDescr

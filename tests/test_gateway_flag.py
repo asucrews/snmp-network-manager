@@ -147,5 +147,38 @@ class TestGatewayFlagKept(unittest.TestCase):
         self.assertFalse(self._flag(h.poll(), "core-switch"))
 
 
+class TestGatewayWholeWordName(unittest.TestCase):
+    """The gateway name rule matches whole words only: the brand "Firewalla"
+    contains "firewall" but is not a gateway by name. A box that is really a
+    gateway (SNMP ip_forwarding) keeps its flag whatever it is called."""
+
+    def _flag(self, snap, title):
+        return snap["graph"]["nodes"][f"device:{title}"]["attrs"].get(
+            "is_gateway"
+        )
+
+    def test_firewall_still_matches_by_name(self):
+        h = Harness("Firewall 1")
+        self.assertTrue(self._flag(h.poll(), "Firewall 1"))
+
+    def test_firewalla_only_name_does_not_match(self):
+        h = Harness("Firewalla Box 1")
+        self.assertFalse(self._flag(h.poll(), "Firewalla Box 1"))
+
+    def test_ap_named_like_firewall_brand_does_not_match(self):
+        h = Harness("Access Point Firewalla AP7 1")
+        self.assertFalse(self._flag(h.poll(), "Access Point Firewalla AP7 1"))
+
+    def test_firewalla_box_stays_gateway_via_ip_forwarding(self):
+        h = Harness("Firewalla Box 1")
+        h.client.ip_forwarding = "1"
+        self.assertTrue(self._flag(h.poll(), "Firewalla Box 1"))
+
+    def test_router_and_gateway_still_match_by_name(self):
+        for title in ("Router 1", "Gateway 2"):
+            h = Harness(title)
+            self.assertTrue(self._flag(h.poll(), title))
+
+
 if __name__ == "__main__":
     unittest.main()
