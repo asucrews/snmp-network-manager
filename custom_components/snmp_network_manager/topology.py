@@ -2245,7 +2245,25 @@ class TopologyEngine:
                     ip_fwd = data.get("ip_forwarding")
                     if ip_fwd == "1" or ip_fwd == 1:
                         is_gateway = True
-                        
+
+                # Unknown, not "not a gateway": when the SNMP inputs were
+                # not fetched this poll, keep the stored flag so a failed
+                # poll never flips a root. A successful poll that says
+                # "not a gateway" still clears it.
+                if not is_gateway and (
+                    data.get("sys_descr") is None
+                    or data.get("ip_addrs") is None
+                    or data.get("ip_forwarding") is None
+                ):
+                    prev_node = (stored_data.get("nodes", {}) or {}).get(
+                        switch_id, {}
+                    )
+                    is_gateway = bool(
+                        (prev_node.get("attrs", {}) or {}).get(
+                            "is_gateway", False
+                        )
+                    )
+
                 # Overrides: switches with "switch" in the name/metadata are not gateways
                 sys_descr_val = data.get("sys_descr")
                 if is_gateway and is_switch_device(name, sys_descr_val, matching_dev):
