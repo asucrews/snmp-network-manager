@@ -2284,10 +2284,17 @@ class TopologyEngine:
                             else None
                         )
                     ):
-                        if not is_access_point_device(
-                            matching_dev
-                        ) and not is_switch_device(
-                            name, data.get("sys_descr"), matching_dev
+                        # The AP exclusion above relies on the registry match; a
+                        # polled AP with no registry match is still skipped via
+                        # the node's is_ap flag, set earlier from the poll name
+                        # (without it, a "Firewalla" sysDescr alone would flag
+                        # it a gateway).
+                        if (
+                            not is_access_point_device(matching_dev)
+                            and not nodes[switch_id]["attrs"].get("is_ap")
+                            and not is_switch_device(
+                                name, data.get("sys_descr"), matching_dev
+                            )
                         ):
                             is_gateway = True
 

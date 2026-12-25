@@ -181,9 +181,11 @@ class TestGatewayWholeWordName(unittest.TestCase):
 
 
 class TestFirewallaManufacturerRule(unittest.TestCase):
-    """D8b: the registry and sysDescr checks match whole words only, so the
-    brand "Firewalla" never matches by name; one explicit rule keeps a
-    Firewalla-made box (not AP, not switch) a gateway."""
+    """D8b: the registry and sysDescr gateway checks match whole words only,
+    so the brand "Firewalla" never matches by name; one explicit rule keeps
+    a Firewalla box a gateway when the whole-word brand token "firewalla"
+    appears in its sysDescr or its matched registry manufacturer, unless it
+    is an AP (registry match, or the poll-name is_ap flag) or a switch."""
 
     def _flag(self, snap, title):
         return snap["graph"]["nodes"][f"device:{title}"]["attrs"].get(
@@ -273,6 +275,13 @@ class TestFirewallaManufacturerRule(unittest.TestCase):
         h = Harness("Plain Box 1")
         h.client.sys_descr = "Linux Firewalla 5.15"
         self.assertTrue(self._flag(h.poll(), "Plain Box 1"))
+
+    def test_ap_poll_name_without_registry_match_is_not_gateway(self):
+        # No registry match, but the poll name already flagged the node
+        # is_ap: the "Firewalla" sysDescr must not flag it a gateway.
+        h = Harness("AP Firewalla Box 1")
+        h.client.sys_descr = "Linux Firewalla 5.15"
+        self.assertFalse(self._flag(h.poll(), "AP Firewalla Box 1"))
 
 
 if __name__ == "__main__":
