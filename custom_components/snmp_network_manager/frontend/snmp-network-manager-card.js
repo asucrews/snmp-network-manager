@@ -1356,11 +1356,23 @@ class SnmpNetworkManagerCard extends HTMLElement {
       const reach = base * 5.5 + 60;
       const near = obs.filter(n => Math.hypot(n.x - S.x, n.y - S.y) < reach + 200);
       const NX = near.map(n => n.x), NY = near.map(n => n.y), NR = near.map(rOf);
-      const nearBoxes = near.filter(hasLabel).map(n => {
+      // D12: the label boxes of non-path nodes that show a label (devices; endpoints
+      // only when endpoint labels are on) are obstacles for the path anywhere on the
+      // map, not just near S. Boxes use the widest variant the node can show (name
+      // plus " (00)" for counted devices), never state.
+      const labBoxOf = (n) => {
+        const name = nameOf(n.id);
+        const variants = n.kind === 'device'
+          ? [this._nodeNameLines(n, name), this._nodeNameLines(n, `${name} (00)`)]
+          : [this._nodeNameLines(n, name)];
         const k = SIDES.indexOf(n.labelSide || 'right');
-        const b = relBoxes(n.id, n)[k < 0 ? 0 : k];
-        return { x0: n.x + b.x0, x1: n.x + b.x1, y0: n.y + b.y0, y1: n.y + b.y1 };
-      });
+        const side = SIDES[k < 0 ? 0 : k];
+        const r = rOf(n);
+        const boxes = variants.map(v => this._labelBox(0, 0, r, v, side, false));
+        return { x0: n.x + Math.min(...boxes.map(b => b.x0)), x1: n.x + Math.max(...boxes.map(b => b.x1)),
+          y0: n.y + Math.min(...boxes.map(b => b.y0)), y1: n.y + Math.max(...boxes.map(b => b.y1)) };
+      };
+      const labBoxes = obs.filter(hasLabel).map(labBoxOf);
       const nearSet = new Set(near.map(n => n.id));
       const obsEdges = [];
       const extEdges = [];
@@ -1472,11 +1484,14 @@ class SnmpNetworkManagerCard extends HTMLElement {
             const want = nl === 2 ? 16 : (nl === 1 ? 30 : 44);
             if (d < want) add('spacing', (want - d) * (want - d) * 3 + (d - R[k] - R[o] < 6 ? 1500 : 0));
           }
-          nearBoxes.forEach(b => { if (ov(b.x0, b.x1, b.y0, b.y1, x - r - 2, x + r + 2, y - r - 2, y + r + 2) > 0) add('obsLabelOnNode', 400); });
+          labBoxes.forEach(b => { if (ov(b.x0, b.x1, b.y0, b.y1, x - r - 2, x + r + 2, y - r - 2, y + r + 2) > 0) add('obsLabelOnNode', 400); });
           const pk = PID[k];
           if (pk < 0) return;
           const px = X[pk], py = Y[pk];
           for (let q = 0; q < NX.length; q++) if (segD(NX[q], NY[q], px, py, x, y) < NR[q] + 4) add('lineThruObs', 600);
+          // D12: a path line through a non-path node's label costs like a line through
+          // a node (600; 3000 in the strict tier, as bad as a label on its own line).
+          labBoxes.forEach(b => { if (segInBox(px, py, x, y, b, R[k] + 2)) add('lineThruLabel', strict ? 3000 : 600); });
           obsEdges.forEach(e => { if (crosses(px, py, x, y, e[0], e[1], e[2], e[3])) add('crossObs', leaf[k] ? 8 : 40); });
           live.forEach(o => {
             if (o === k || o === pk) return;
@@ -1530,7 +1545,7 @@ class SnmpNetworkManagerCard extends HTMLElement {
             let own = false, hits = 0;
             const onIcon = (x, y, r) => rb.parts.some(p => Math.hypot(Math.max(X[k] + p.x0 - x, 0, x - X[k] - p.x1),
               Math.max(Y[k] + p.y0 - y, 0, y - Y[k] - p.y1)) < r);
-            nearBoxes.forEach(o => { const a = ov(b.x0 - 2, b.x1 + 2, b.y0 - 1, b.y1 + 1, o.x0, o.x1, o.y0, o.y1); if (a > 0) { s += 400 + a * 3; hits++; } });
+            labBoxes.forEach(o => { const a = ov(b.x0 - 2, b.x1 + 2, b.y0 - 1, b.y1 + 1, o.x0, o.x1, o.y0, o.y1); if (a > 0) { s += 400 + a * 3; hits++; } });
             for (let q = 0; q < NX.length; q++) {
               const a = ov(b.x0, b.x1, b.y0, b.y1, NX[q] - NR[q] - 1, NX[q] + NR[q] + 1, NY[q] - NR[q] - 1, NY[q] + NR[q] + 1);
               if (a > 0) { s += 400 + a * 3; if (onIcon(NX[q], NY[q], NR[q])) hits++; }
@@ -1682,7 +1697,7 @@ class SnmpNetworkManagerCard extends HTMLElement {
           // and no more lines through nodes or crossing path lines.
           const strict = search(true);
           const allow = this._narrowMap ? 1 : 0;
-          const thru = (r) => ['lineThruObs', 'lineThruGroup', 'extThru', 'crossGroup'].reduce((t, key) => t + (r.br[key] || 0), 0);
+          const thru = (r) => ['lineThruObs', 'lineThruGroup', 'lineThruLabel', 'extThru', 'crossGroup'].reduce((t, key) => t + (r.br[key] || 0), 0);
           if (n(strict, 'own') < n(best, 'own') && (n(strict, 'hits') <= allow || n(strict, 'hits') < n(best, 'hits')) &&
               n(strict, 'out') <= n(best, 'out') && thru(strict) <= thru(best)) {
             best = { ...strict, redo: 'search' };
