@@ -31,6 +31,28 @@ function isGatewayNode(node, id) {
   return hasGatewayWord(name);
 }
 
+// D8c: layout roots keep their pre-0.1.16 membership. An access point the old
+// substring name rule would have rooted (its name contains gateway, router or
+// firewall, e.g. a Firewalla AP) stays a layout root, as the 0.1.15 card placed
+// it — without becoming a gateway: Q1=A still owns identity (icons, counts,
+// isGatewayNode). APs that never matched the old rule ("Access Point Wifi …")
+// are unaffected, so stand-in layouts do not move.
+function isLegacyRootedAP(node, id) {
+  if (!node || node.kind !== 'device' || isMediaConverter(node)) return false;
+  const name = node.attrs?.name || String(id ?? '').split(':').pop();
+  const isAP = node.attrs?.is_ap || name.startsWith('AP') ||
+    /^ap([ -]|$)/i.test(name) || String(id ?? '').includes(':ap:');
+  if (!isAP) return false;
+  const lower = name.toLowerCase();
+  return lower.includes('gateway') || lower.includes('router') || lower.includes('firewall');
+}
+
+// D8c: the layout-root predicate. Gateways as Q1=A defines them, plus APs that
+// keep their pre-0.1.16 root spot.
+function isLayoutRoot(node, id) {
+  return isGatewayNode(node, id) || isLegacyRootedAP(node, id);
+}
+
 // BFS visit order: infrastructure devices first, then media converters,
 // then ordinary endpoints, so a converter path reads outward from the root.
 function bfsNodeRank(node) {
@@ -665,10 +687,11 @@ class SnmpNetworkManagerCard extends HTMLElement {
     const visited = new Set();
     const roots = [];
     
-    // Identify gateways/routers/firewalls as primary roots
+    // Identify gateways/routers/firewalls as primary roots (D8c: plus APs that
+    // keep their pre-0.1.16 root spot)
     Object.keys(newNodes).forEach(id => {
       const node = newNodes[id];
-      if (node.kind === 'device' && isGatewayNode(node, id)) {
+      if (node.kind === 'device' && isLayoutRoot(node, id)) {
         roots.push(id);
         visited.add(id);
       }
@@ -915,10 +938,11 @@ class SnmpNetworkManagerCard extends HTMLElement {
     const visited = new Set();
     const roots = [];
     
-    // Step 1: Identify gateways/routers/firewalls as primary roots
+    // Step 1: Identify gateways/routers/firewalls as primary roots (D8c: plus
+    // APs that keep their pre-0.1.16 root spot)
     Object.keys(newNodes).forEach(id => {
       const node = newNodes[id];
-      if (node.kind === 'device' && isGatewayNode(node, id)) {
+      if (node.kind === 'device' && isLayoutRoot(node, id)) {
         roots.push(id);
         visited.add(id);
       }
@@ -1005,7 +1029,7 @@ class SnmpNetworkManagerCard extends HTMLElement {
   // two staggered rows 14 px apart with the dots of a row 14 px apart. Shared by the
   // clustered tree pass and the concentric/grid path overlay (D17); rawNodes carries
   // the node copies to spread (parentId rides along where the caller set it).
-  _placeClusterNodes(node, children, twoRows, rawNodes, width, height) {
+  _placeClusterNodes(node, children, twoRows, rawNodes, width, height, clampOnly = false) {
     const numChildren = children.length;
     const clusterRadius = twoRows ? Math.max(65, (14 * numChildren) / (4 * Math.PI))
       : Math.min(65 + numChildren * 2.5, 120);
@@ -1022,8 +1046,11 @@ class SnmpNetworkManagerCard extends HTMLElement {
     // shifts inward by the overflow (all its dots by the same offset, the parent
     // unchanged); in two-row mode the rows keep their spacing. Per-dot clamping
     // used to stack the overflowed dots on each other.
+    // D8c round 2: without a converter path there is no corridor to protect, so
+    // the ring keeps the 0.1.13 positions exactly (per-dot clamp, no shift) and
+    // F' stays clean on option-off payloads.
     let dx = 0, dy = 0;
-    if (pts.length) {
+    if (!clampOnly && pts.length) {
       const xs = pts.map(p => p[0]), ys = pts.map(p => p[1]);
       const minX = Math.min(...xs), maxX = Math.max(...xs);
       const minY = Math.min(...ys), maxY = Math.max(...ys);
@@ -1033,8 +1060,13 @@ class SnmpNetworkManagerCard extends HTMLElement {
     }
     children.forEach((childId, idx) => {
       const childNode = { ...rawNodes[childId], id: childId };
-      childNode.x = pts[idx][0] + dx;
-      childNode.y = pts[idx][1] + dy;
+      if (clampOnly) {
+        childNode.x = Math.max(30, Math.min(width - 30, pts[idx][0]));
+        childNode.y = Math.max(30, Math.min(height - 30, pts[idx][1]));
+      } else {
+        childNode.x = pts[idx][0] + dx;
+        childNode.y = pts[idx][1] + dy;
+      }
       this._nodes[childId] = childNode;
     });
   }
@@ -1085,7 +1117,9 @@ class SnmpNetworkManagerCard extends HTMLElement {
       return child?.kind === 'endpoint' && !isMediaConverter(child) && (adj[cId] || []).length === 0;
     };
     const placeCluster = (node, children, twoRows = false) =>
-      this._placeClusterNodes(node, children, twoRows, newNodes, width, height);
+      // D8c round 2: without a converter path the ring keeps the 0.1.13 positions
+      // exactly (per-dot clamp, no shift) so option-off F' stays clean.
+      this._placeClusterNodes(node, children, twoRows, newNodes, width, height, segRoots.size === 0);
 
     // Step 6: Recursive positioning function
     const positionSubtree = (nodeId, depth, parentX, parentY, startAngle, endAngle) => {
@@ -1713,8 +1747,8 @@ class SnmpNetworkManagerCard extends HTMLElement {
         // build runs thousands of times and must not accumulate duplicates).
         const movLeaves = sLeaves.filter(c => !isFixed(c));
         // The chain is placed before the S-leaf gap search so the search sees the
-        // corridor (place/roomArc are hoisted function declarations; Rc/rooms ride
-        // along so the call below sees initialized bindings).
+        // corridor (place is a hoisted function declaration; Rc rides along so
+        // the call below sees initialized bindings).
         // Wide maps have room: floor the client arcs so a switch and S keep the
         // clearance the wide gate restores (22.8 px plus the two radii) instead of
         // the U-coupled radius the search prefers. Below 600 px the floor never
@@ -1722,27 +1756,11 @@ class SnmpNetworkManagerCard extends HTMLElement {
         // afford it).
         const arcFloor = width >= 600 ? 43 : 0;
         const Rc = Math.max(30, U * 0.55, arcFloor);
-        const rooms = [];
         place(a0, sx + U * Math.cos(theta), sy + U * Math.sin(theta), theta, 0, 0);
-        // D16 churn guard: two phantom dots per room arc, in the slots a joining client
-        // and the one after would take. Scored like leaves (never drawn, never
-        // cached) so the search leaves room for them; a room_client_plus then appends
-        // cleanly and the slot after stays reserved. One slot is not enough: the
-        // search may accept a colliding single phantom where the map is tight.
-        // Per-build copies: the shared R/leaf/lab/rel below must never grow inside
-        // build (it runs thousands of times per search).
+        // D8c round 2: no D16 phantom dots. Room arcs are centered one-row again,
+        // so a joining client re-spreads its arc; core stillness comes from the
+        // cache key (leaves stay out of it) and the by-id restore, as at c382756.
         const RR = R.slice(), LL = leaf.slice(), BB = lab.slice(), EE = rel.slice();
-        rooms.forEach(rm => {
-          const arc = roomArc(rm.n + 1);
-          const arcStart = rm.ang + rm.side * rot - (arc.rows2 ? 1.7 : 3.4) / 2;
-          for (let s2 = 0; s2 < 2; s2++) {
-            const slot = rm.n + s2;
-            const a = arcStart + slot * arc.lsa;
-            const rj = arc.Rr + (arc.rows2 && slot % 2 ? 16 : 0);
-            X.push(rm.x + rj * Math.cos(a)); Y.push(rm.y + rj * Math.sin(a)); PID.push(rm.k);
-            RR.push(6); LL.push(true); BB.push(false); EE.push(null);
-          }
-        });
         ids.forEach((id, k) => { if (isFixed(id) && nodes[id] && X[k] !== undefined) { X[k] = nodes[id].x; Y[k] = nodes[id].y; } });
         const C = { X, Y, PID, R: RR, leaf: LL, lab: BB, rel: EE };
         if (sSide !== null && movLeaves.length) {
@@ -1797,14 +1815,6 @@ class SnmpNetworkManagerCard extends HTMLElement {
             X[k] = sx + rr * Math.cos(a); Y[k] = sy + rr * Math.sin(a); PID[k] = 0;
           });
         }
-        // Room-arc geometry for n dots (D15 constants); shared by the drawn arc and
-        // the D16 phantom slot so the phantom sits exactly where a joining client lands.
-        function roomArc(n) {
-          const ls0 = n > 1 ? Math.min(0.6, 3.4 / (n - 1)) : 0;
-          const rows2 = n > 3 && Rc * ls0 < 14;
-          const lsa = n > 1 ? (rows2 ? Math.max(0.2, Math.min(0.3, 1.7 / (n - 1))) : ls0) : 0;
-          return { rows2, lsa, Rr: rows2 ? Math.max(Rc, 15 / (2 * lsa)) : Rc };
-        }
         function place(id, x, y, ang, pk, side) {
           const k = idx[id];
           X[k] = x; Y[k] = y; PID[k] = pk;
@@ -1816,23 +1826,14 @@ class SnmpNetworkManagerCard extends HTMLElement {
             const off = i - (inner.length - 1) / 2, a = ang + off * step;
             place(c, x + U * Math.cos(a), y + U * Math.sin(a), a, k, id === a0 ? Math.sign(off) : side);
           });
-          // D15: a room switch behind a converter whose clients don't fit on its arc
-          // at dot spacing gets two staggered rows, the rule S's own leaf arc already
-          // has: same 0.2/0.3 angle steps, 15 px chord and 16 px stagger.
-          // Anchored at a fixed start, not centered: when a client joins or leaves,
-          // the dots before it keep their exact angles and the change appends (or
-          // drops) at the end, so client churn never re-spreads the arc and the
-          // cache keeps holding. Same row/step constants as above.
-          const arc = roomArc(leaves.length);
-          const arcStart = ang + side * rot - (arc.rows2 ? 1.7 : 3.4) / 2;
+          // D8c round 2: room-switch client arcs are one centered row, as before
+          // 0.1.16. The anchored two-row rule moved room clients inward (small L5)
+          // and off the 0.1.13 map (F'); the AP ring keeps its own two rows.
+          const ls = leaves.length > 1 ? Math.min(0.6, 3.4 / (leaves.length - 1)) : 0;
           leaves.forEach((c, i) => {
-            const a = arcStart + i * arc.lsa, j = idx[c];
-            const rj = arc.Rr + (arc.rows2 && i % 2 ? 16 : 0);
-            X[j] = x + rj * Math.cos(a); Y[j] = y + rj * Math.sin(a); PID[j] = k;
+            const a = ang + side * rot + (i - (leaves.length - 1) / 2) * ls, j = idx[c];
+            X[j] = x + Rc * Math.cos(a); Y[j] = y + Rc * Math.sin(a); PID[j] = k;
           });
-          // Phantom slots only for room switches (devices behind a converter, never
-          // S): converters never grow client arcs, and S has its own leaf arc.
-          if (raw(id)?.kind === 'device' && id !== sId) rooms.push({ x, y, ang, side, rot, n: leaves.length, k });
         }
         return C;
       };
@@ -1840,14 +1841,13 @@ class SnmpNetworkManagerCard extends HTMLElement {
       // stage: 1 = chain only (no S leaves), 2 = + label room check, 3 = + label sides.
       // strict: labels may not touch their own lines at all and may use all 16 sides.
       const score = (C, theta, U, shift, stage, sSide = null, strict = false) => {
-        // R/leaf/lab/rel ride on C: per-build copies with the phantoms (the shared
-        // ones below stay fixed for the whole search).
+        // R/leaf/lab/rel ride on C: per-build copies (the shared ones below stay
+        // fixed for the whole search).
         const { X, Y, PID, R, leaf, lab, rel } = C;
         const br = {};
         const add = (k, v) => { if (v) br[k] = (br[k] || 0) + v; };
         add('pref', 20 * (1 - Math.cos(theta - outward)) + (base - U) * 0.6 + shift.d * 0.8);
         const live = [];
-        // X can also hold D16 phantom dots past ids.length; they score like leaves.
         for (let k = 0; k < X.length; k++) if (X[k] !== undefined) live.push(k);
         const m = 22;
         live.forEach((k, i) => {
@@ -2027,24 +2027,34 @@ class SnmpNetworkManagerCard extends HTMLElement {
       // 0.1.13 position does.
       const hit = cached && { ...cached, shift: { d: cached.shift.d, a: cached.shift.a - outward } };
       let best = null;
-      // Reuse compares the drawn map only: phantom dots (D16 growth slots past
-      // ids.length) are scored while searching so the search leaves room for them,
-      // but they are never drawn, so a phantom touching an obstacle must not by
-      // itself fail the reuse check and re-place the path. Real room leaves stay
-      // scored: a joining client that genuinely lands on something still searches
-      // again, and the L4 limit flags it if it did not.
-      const chainPen = (c) => {
+      // Reuse compares the chain alone (stage 1: spacing, clearance, lines,
+      // crossings, map edges; no labels). A joining leaf that genuinely lands on
+      // something still searches again, and the L4 limit flags it if it did not.
+      // D8c round 2: the reuse gate ignores the clearHard cliff. The cliff prices
+      // near-misses above the L2 limit as unviable so fresh searches avoid them,
+      // but a joining leaf that lands in the slack range (L2-legal) must not
+      // force a full re-place that moves the path on churn; the L2 limit itself
+      // still flags any real violation in every layout.
+      const chainPen = (c, skipCliff) => {
         const C = build(c.theta, c.U, null, c.fork, c.shift, 0);
         for (let k = ids.length; k < C.X.length; k++) C.X[k] = undefined;
-        return score(C, c.theta, c.U, c.shift, 1).pen;
+        const r = score(C, c.theta, c.U, c.shift, 1);
+        return skipCliff ? r.pen - (r.br.clearHard || 0) : r.pen;
       };
-      if (hit && chainPen(hit) <= hit.chainPen + 1000) {
+      if (hit && chainPen(hit, true) <= hit.chainPen + 1000) {
         best = { ...hit, C: build(hit.theta, hit.U, hit.sSide, hit.fork, hit.shift, hit.rot), br: {}, cached: true };
         // A fresh search may have polished node positions past the grid (see
         // below); the cache key already pins every input, so restore those exact
         // positions instead of the unpolished rebuild. Without this the layout
         // after a cache hit would differ from the measured fresh one.
-        if (hit.pos) hit.pos.forEach(([x, y], k) => { best.C.X[k] = x; best.C.Y[k] = y; });
+        // D8c round 2: restore by node id, not by index. A joining or leaving
+        // leaf shifts later indices, which used to misassign every stored
+        // position and move the path on room churn; new ids keep their
+        // parametric-build slots.
+        if (hit.pos) ids.forEach((id, k) => {
+          const p = hit.pos[id];
+          if (p && Number.isFinite(p[0]) && Number.isFinite(p[1])) { best.C.X[k] = p[0]; best.C.Y[k] = p[1]; }
+        });
       }
       if (!best) {
       const shifts = [{ d: 0, a: 0 }];
@@ -2177,8 +2187,8 @@ class SnmpNetworkManagerCard extends HTMLElement {
       this._segCache.delete(cacheKey);
       this._segCache.set(cacheKey, { theta: best.theta, U: best.U, fork: best.fork,
         shift: { d: best.shift.d, a: best.shift.a + outward },
-        sSide: best.sSide, rot: best.rot, pen: best.pen, sides: best.sides, chainPen: chainPen(best),
-        pos: ids.map((id, k) => [best.C.X[k], best.C.Y[k]]) });
+        sSide: best.sSide, rot: best.rot, pen: best.pen, sides: best.sides, chainPen: chainPen(best, true),
+        pos: Object.fromEntries(ids.map((id, k) => [id, [best.C.X[k], best.C.Y[k]]])) });
       }
       if (this._segCtx && this._segCtx.params && best && Number.isFinite(best.theta)) {
         this._segCtx.params[a0] = {
