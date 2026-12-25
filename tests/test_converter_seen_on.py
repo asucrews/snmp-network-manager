@@ -273,6 +273,132 @@ class TestApplyConverterSeenOn(unittest.TestCase):
         )
 
 
+class TestApplyConverterStamps(unittest.TestCase):
+    NID = "endpoint:02:00:00:00:00:A1"
+    MAC = "0200000000A1"
+    ROWS = [["device:Switch-A", "Port1", 2500]]
+
+    def _node(self, **attrs):
+        base = {"mac": "02:00:00:00:00:A1"}
+        base.update(attrs)
+        return {self.NID: {"kind": "endpoint", "attrs": base}}
+
+    def _fdb_edge(self, dst, port, historical=False):
+        attrs = {"bridge_port": port}
+        if historical:
+            attrs["is_historical"] = True
+        return {"kind": "fdb", "src": self.NID, "dst": dst, "attrs": attrs}
+
+    def test_hits_write_seen_at(self):
+        nodes = self._node()
+        topology_mod.apply_converter_seen_on(
+            nodes,
+            {self.MAC: [("device:Switch-A", "Port1", 2500)]},
+            {self.MAC},
+            [],
+            100.0,
+        )
+        attrs = nodes[self.NID]["attrs"]
+        self.assertEqual(attrs["converter_seen_on"], self.ROWS)
+        self.assertEqual(attrs["converter_seen_at"], 100.0)
+        self.assertNotIn("converter_elsewhere_at", attrs)
+
+    def test_no_hits_keep_both_stamps(self):
+        nodes = self._node(
+            converter_seen_on=[list(r) for r in self.ROWS],
+            converter_seen_at=50.0,
+            converter_elsewhere_at=40.0,
+        )
+        topology_mod.apply_converter_seen_on(
+            nodes, {}, {self.MAC}, [], 100.0
+        )
+        attrs = nodes[self.NID]["attrs"]
+        self.assertEqual(attrs["converter_seen_on"], self.ROWS)
+        self.assertEqual(attrs["converter_seen_at"], 50.0)
+        self.assertEqual(attrs["converter_elsewhere_at"], 40.0)
+
+    def test_live_non_own_parent_edge_writes_elsewhere(self):
+        nodes = self._node(converter_seen_on=[list(r) for r in self.ROWS])
+        edges = [self._fdb_edge("device:Switch-B", "Port9")]
+        topology_mod.apply_converter_seen_on(
+            nodes, {}, {self.MAC}, edges, 100.0
+        )
+        self.assertEqual(
+            nodes[self.NID]["attrs"]["converter_elsewhere_at"], 100.0
+        )
+
+    def test_live_lldp_parent_edge_writes_elsewhere(self):
+        nodes = self._node(converter_seen_on=[list(r) for r in self.ROWS])
+        edges = [{
+            "kind": "lldp",
+            "src": "device:Switch-B",
+            "dst": self.NID,
+            "attrs": {"bridge_port": "Port9"},
+        }]
+        topology_mod.apply_converter_seen_on(
+            nodes, {}, {self.MAC}, edges, 100.0
+        )
+        self.assertEqual(
+            nodes[self.NID]["attrs"]["converter_elsewhere_at"], 100.0
+        )
+
+    def test_live_own_trunk_edge_writes_no_elsewhere(self):
+        # Reboot window: no LLDP rows, the converter gets a live edge to
+        # the trunk port. That edge is the FDB saying the same thing as
+        # the row, so it must not count as elsewhere.
+        nodes = self._node(converter_seen_on=[list(r) for r in self.ROWS])
+        edges = [self._fdb_edge("device:Switch-A", "port1 ")]
+        topology_mod.apply_converter_seen_on(
+            nodes, {}, {self.MAC}, edges, 100.0
+        )
+        self.assertNotIn(
+            "converter_elsewhere_at", nodes[self.NID]["attrs"]
+        )
+
+    def test_historical_non_own_edge_writes_no_elsewhere(self):
+        nodes = self._node(converter_seen_on=[list(r) for r in self.ROWS])
+        edges = [self._fdb_edge("device:Switch-B", "Port9", historical=True)]
+        topology_mod.apply_converter_seen_on(
+            nodes, {}, {self.MAC}, edges, 100.0
+        )
+        self.assertNotIn(
+            "converter_elsewhere_at", nodes[self.NID]["attrs"]
+        )
+
+    def test_mac_no_longer_converter_pops_all_three(self):
+        nodes = self._node(
+            converter_seen_on=[list(r) for r in self.ROWS],
+            converter_seen_at=50.0,
+            converter_elsewhere_at=40.0,
+        )
+        topology_mod.apply_converter_seen_on(
+            nodes,
+            {self.MAC: [("device:Switch-A", "Port1", 2500)]},
+            set(),
+            [],
+            100.0,
+        )
+        attrs = nodes[self.NID]["attrs"]
+        self.assertNotIn("converter_seen_on", attrs)
+        self.assertNotIn("converter_seen_at", attrs)
+        self.assertNotIn("converter_elsewhere_at", attrs)
+
+    def test_missing_edges_or_now_writes_no_stamps(self):
+        for edges, now in ((None, 100.0), ([], None), (None, None)):
+            nodes = self._node()
+            topology_mod.apply_converter_seen_on(
+                nodes,
+                {self.MAC: [("device:Switch-A", "Port1", 2500)]},
+                {self.MAC},
+                edges,
+                now,
+            )
+            attrs = nodes[self.NID]["attrs"]
+            self.assertEqual(attrs["converter_seen_on"], self.ROWS)
+            self.assertNotIn("converter_seen_at", attrs)
+            self.assertNotIn("converter_elsewhere_at", attrs)
+
+
 class TestUpdateLldpAbsent(unittest.TestCase):
     def _edge(self, src="device:Agg-Switch", dst="device:Edge-Switch",
               port="Port1", via=None, historical=False):
@@ -566,6 +692,11 @@ class TestConverterSeenOnEndToEnd(unittest.TestCase):
             node["attrs"].get("converter_seen_on"),
             [["device:Agg-Switch", "Port1", 2500]],
         )
+        # End to end: the poll writes converter_seen_at, and with no live
+        # non-trunk parent edge there is no elsewhere stamp.
+        seen_at = node["attrs"].get("converter_seen_at")
+        self.assertIsInstance(seen_at, float)
+        self.assertNotIn("converter_elsewhere_at", node["attrs"])
         self.assertEqual(snap.get("lldp_ok"), ["device:Agg-Switch"])
         self.assertEqual(
             snap.get("lldp_absent"),

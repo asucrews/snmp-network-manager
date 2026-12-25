@@ -1401,33 +1401,96 @@ def _lookup_device_entry(dev_reg: dr.DeviceRegistry | None, device_id: str):
     return None
 
 
-def apply_converter_seen_on(merged_nodes, trunk_fdb_hits, converter_macs):
+def _same_port(a, b) -> bool:
+    """Port compare, stripped and case-insensitive, as the view uses."""
+    return str(a or "").strip().lower() == str(b or "").strip().lower()
+
+
+def _converter_seen_live_elsewhere(nid, rows, edges) -> bool:
+    """True when the converter has a live stored parent edge elsewhere.
+
+    A parent edge is an ``fdb`` edge from the node or an ``lldp`` edge to
+    it. It counts as "elsewhere" when it is not an own trunk edge of any
+    ``[switch_id, port]`` row: an own trunk edge is the FDB saying the
+    same thing as the row, not a sighting somewhere else. Historical
+    edges never count: at the poll that rewrites the rows, every
+    non-own parent edge is historical, hence older than the sighting.
+    """
+    own_rows = []
+    for row in rows or []:
+        try:
+            own_rows.append((row[0], row[1]))
+        except (TypeError, IndexError):
+            continue
+    for edge in edges or []:
+        kind = edge.get("kind")
+        if kind == "fdb":
+            if edge.get("src") != nid:
+                continue
+        elif kind == "lldp":
+            if edge.get("dst") != nid:
+                continue
+        else:
+            continue
+        edge_attrs = edge.get("attrs") or {}
+        if edge_attrs.get("is_historical"):
+            continue
+        if kind == "fdb" and any(
+            edge.get("dst") == switch_id
+            and _same_port(edge_attrs.get("bridge_port"), port)
+            for switch_id, port in own_rows
+        ):
+            continue
+        return True
+    return False
+
+
+def apply_converter_seen_on(merged_nodes, trunk_fdb_hits, converter_macs,
+                            edges=None, now=None):
     """Stamp converter nodes with their last-known trunk location.
 
     For each endpoint node whose MAC is in ``converter_macs``: when the FDB
     trunk skip saw it this poll, set ``attrs["converter_seen_on"]`` to the
     sorted unique ``[switch_id, port_name, speed]`` list (cap 8); otherwise
-    keep the stored value, which is the last known place. Nodes whose MAC is
-    no longer a converter lose the attribute (stored attrs persist).
+    keep the stored value, which is the last known place. Nodes whose MAC
+    is no longer a converter lose the attribute (stored attrs persist).
+
+    When ``edges`` (this poll's live edges plus restored historical ones)
+    and ``now`` (one poll timestamp) are given, two freshness stamps are
+    maintained so the view can tell a fresh trunk sighting from an older
+    historical parent edge after a cable move: ``converter_seen_at`` is
+    written exactly when ``converter_seen_on`` is rewritten, and
+    ``converter_elsewhere_at`` when the converter has a live stored
+    parent edge that is not an own trunk edge of any of its rows. Both
+    are kept otherwise, and both are popped with ``converter_seen_on``.
+    With ``edges`` or ``now`` missing only the rows change.
     """
     hits = trunk_fdb_hits or {}
     converters = converter_macs or set()
-    for node in (merged_nodes or {}).values():
+    stamp = edges is not None and now is not None
+    for nid, node in (merged_nodes or {}).items():
         attrs = node.setdefault("attrs", {})
         mac = normalize_mac(attrs.get("mac"))
         if not mac or mac not in converters:
             attrs.pop("converter_seen_on", None)
+            attrs.pop("converter_seen_at", None)
+            attrs.pop("converter_elsewhere_at", None)
             continue
         if node.get("kind") != "endpoint":
             continue
         node_hits = hits.get(mac)
-        if not node_hits:
-            continue
-        ordered = sorted(
-            {(s, p, sp) for s, p, sp in node_hits},
-            key=lambda t: (t[0], t[1], t[2] if t[2] is not None else -1),
-        )
-        attrs["converter_seen_on"] = [[s, p, sp] for s, p, sp in ordered[:8]]
+        if node_hits:
+            ordered = sorted(
+                {(s, p, sp) for s, p, sp in node_hits},
+                key=lambda t: (t[0], t[1], t[2] if t[2] is not None else -1),
+            )
+            attrs["converter_seen_on"] = [[s, p, sp] for s, p, sp in ordered[:8]]
+            if stamp:
+                attrs["converter_seen_at"] = now
+        if stamp and _converter_seen_live_elsewhere(
+            nid, attrs.get("converter_seen_on"), edges
+        ):
+            attrs["converter_elsewhere_at"] = now
 
 
 def update_lldp_absent(edges, lldp_ok, lldp_row_ports, prev):
@@ -3572,11 +3635,16 @@ class TopologyEngine:
 
         # Media converters: stamp where they were last seen behind a trunk
         # port. Stored attrs persist, so this keeps the last known place.
+        # The edge list at this point holds this poll's live edges plus
+        # restored historical ones, which is what the elsewhere stamp
+        # needs; one timestamp covers the whole call.
         try:
             apply_converter_seen_on(
                 merged_nodes,
                 trunk_fdb_hits,
                 get_media_converter_macs(dev_reg),
+                edges,
+                time.time(),
             )
         except Exception as converter_err:
             _LOGGER.error("Error updating converter seen-on data: %s", converter_err)
