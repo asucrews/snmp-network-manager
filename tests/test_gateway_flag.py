@@ -60,14 +60,14 @@ class SwitchClient:
 class Harness:
     """One switch, controllable SNMP, seeded store, real fetch_topology."""
 
-    def __init__(self, title, stored_gateway=False):
+    def __init__(self, title, stored_gateway=False, devices=None):
         self.title = title
         self.client = SwitchClient()
         self.entry = MagicMock()
         self.entry.title = title
         self.entry.data = {}
         self.entry.runtime_data = MagicMock(client=self.client)
-        self.dev_reg = T._FakeDeviceRegistry([])
+        self.dev_reg = T._FakeDeviceRegistry(list(devices or []))
         self.dev_reg.async_get = lambda did: None
         self.hass = MagicMock()
         self.hass.async_add_executor_job = AsyncMock(
@@ -178,6 +178,87 @@ class TestGatewayWholeWordName(unittest.TestCase):
         for title in ("Router 1", "Gateway 2"):
             h = Harness(title)
             self.assertTrue(self._flag(h.poll(), title))
+
+
+class TestFirewallaManufacturerRule(unittest.TestCase):
+    """D8b: the registry and sysDescr checks match whole words only, so the
+    brand "Firewalla" never matches by name; one explicit rule keeps a
+    Firewalla-made box (not AP, not switch) a gateway."""
+
+    def _flag(self, snap, title):
+        return snap["graph"]["nodes"][f"device:{title}"]["attrs"].get(
+            "is_gateway"
+        )
+
+    def _poll_with_device(
+        self,
+        title,
+        name,
+        manufacturer,
+        model,
+        sys_descr="Managed Device",
+        ip_forwarding="2",
+    ):
+        h = Harness(
+            title,
+            devices=[
+                T._FakeDevice(
+                    "dev1", name, manufacturer=manufacturer, model=model
+                )
+            ],
+        )
+        h.client.sys_descr = sys_descr
+        h.client.ip_forwarding = ip_forwarding
+        return self._flag(h.poll(), title)
+
+    def test_firewalla_box_is_gateway(self):
+        # No SNMP gateway evidence at all (neutral sysDescr, no public IP,
+        # ipForwarding missing): the exact-manufacturer rule alone flags it.
+        self.assertTrue(
+            self._poll_with_device(
+                "Firewalla Gold",
+                "Firewalla Gold",
+                "Firewalla",
+                "Gold",
+                ip_forwarding=None,
+            )
+        )
+
+    def test_firewalla_ap_is_not_gateway(self):
+        self.assertFalse(
+            self._poll_with_device(
+                "Access Point Firewalla AP7 1",
+                "Access Point Firewalla AP7 1",
+                "Firewalla",
+                "AP7",
+                sys_descr="Linux Firewalla 5.15",
+            )
+        )
+
+    def test_firewalla_switch_is_not_gateway(self):
+        self.assertFalse(
+            self._poll_with_device(
+                "Firewalla Switch SE",
+                "Firewalla Switch SE",
+                "Firewalla",
+                "SE",
+            )
+        )
+
+    def test_whole_word_firewall_manufacturer_is_gateway(self):
+        self.assertTrue(
+            self._poll_with_device(
+                "Edge Appliance 1",
+                "Edge Appliance 1",
+                "Firewall Appliance",
+                "X1",
+            )
+        )
+
+    def test_sysdescr_firewalla_only_is_not_gateway(self):
+        h = Harness("Plain Box 1")
+        h.client.sys_descr = "Linux Firewalla 5.15"
+        self.assertFalse(self._flag(h.poll(), "Plain Box 1"))
 
 
 if __name__ == "__main__":

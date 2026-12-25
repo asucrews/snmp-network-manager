@@ -2177,16 +2177,20 @@ class TopologyEngine:
                             matching_dev = dev
                             nodes[switch_id]["attrs"]["device_id"] = dev.id
                             
-                            dev_model = str(dev.model or "").lower()
-                            dev_manuf = str(dev.manufacturer or "").lower()
-                            dev_name = str(dev.name or "").lower()
-
                             # Check if this device registry entry suggests it's an AP
                             if is_access_point_device(dev):
                                 nodes[switch_id]["attrs"]["is_ap"] = True
 
-                            # Check if this device registry entry suggests it's a gateway
-                            if any(k in dev_manuf or k in dev_model or k in dev_name for k in ["router", "gateway", "firewall"]):
+                            # Check if this device registry entry suggests it's a
+                            # gateway. Gateway words match as whole words only:
+                            # the brand "Firewalla" contains "firewall" but is
+                            # not a gateway by name.
+                            reg_words = (
+                                get_name_words(dev.manufacturer)
+                                | get_name_words(dev.model)
+                                | get_name_words(dev.name)
+                            )
+                            if reg_words & {"router", "gateway", "firewall"}:
                                 nodes[switch_id]["attrs"]["is_gateway"] = True
                             
                             entities = er.async_entries_for_device(ent_reg, dev.id)
@@ -2206,13 +2210,15 @@ class TopologyEngine:
                 if get_name_words(name) & {"gateway", "router", "firewall"}:
                     is_gateway = True
                     
-                # Check 2: SNMP SysDescr
+                # Check 2: SNMP SysDescr. Gateway words match as whole words
+                # only, so a brand name like "Firewalla" never matches.
                 if not is_gateway:
-                    sys_descr = data.get("sys_descr")
-                    if sys_descr:
-                        sys_descr_str = str(sys_descr).lower()
-                        if any(k in sys_descr_str for k in ["router", "gateway", "firewall"]):
-                            is_gateway = True
+                    if get_name_words(data.get("sys_descr")) & {
+                        "router",
+                        "gateway",
+                        "firewall",
+                    }:
+                        is_gateway = True
                             
                 # Check 3: Check IP addresses (public IP presence)
                 if not is_gateway:
@@ -2246,6 +2252,33 @@ class TopologyEngine:
                 if not is_gateway:
                     ip_fwd = data.get("ip_forwarding")
                     if ip_fwd == "1" or ip_fwd == 1:
+                        is_gateway = True
+
+                # Check 5: device-registry evidence (whole words only). The
+                # registry block above writes its verdict into the node, but
+                # the verdict below overwrites it, so registry evidence is
+                # re-evaluated here where it takes effect. The brand
+                # "Firewalla" alone never matches by name.
+                if not is_gateway and matching_dev is not None:
+                    reg_words = (
+                        get_name_words(matching_dev.manufacturer)
+                        | get_name_words(matching_dev.model)
+                        | get_name_words(matching_dev.name)
+                    )
+                    if reg_words & {"router", "gateway", "firewall"}:
+                        is_gateway = True
+                    # Firewalla box products are routers/firewalls: a registry
+                    # manufacturer of exactly "Firewalla" (case-insensitive,
+                    # stripped) is a gateway, unless the device is an access
+                    # point (AP7) or a switch (SE).
+                    elif (
+                        str(matching_dev.manufacturer or "").strip().lower()
+                        == "firewalla"
+                        and not is_access_point_device(matching_dev)
+                        and not is_switch_device(
+                            name, data.get("sys_descr"), matching_dev
+                        )
+                    ):
                         is_gateway = True
 
                 # Unknown, not "not a gateway": when the SNMP inputs were
