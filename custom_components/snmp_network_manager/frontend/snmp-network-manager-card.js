@@ -44,7 +44,7 @@ function isLegacyRootedAP(node, id) {
   // name-only access point ("Access Point Router…") with no is_ap flag. Q1=A
   // still owns identity, so the prefix test lives here, in layout only.
   const isAP = node.attrs?.is_ap || name.startsWith('AP') ||
-    /^ap([ -]|$)/i.test(name) || /^access point(?![a-z0-9])/i.test(name) ||
+    /^ap([ -]|$)/i.test(name) || /^access points?(?![a-z0-9])/i.test(name) ||
     String(id ?? '').includes(':ap:');
   if (!isAP) return false;
   const lower = name.toLowerCase();
@@ -79,7 +79,7 @@ function safeDimension(value, fallback) {
 class SnmpNetworkManagerCard extends HTMLElement {
   constructor() {
     super();
-    console.log("%c[SNMP Network Map] %cInitializing card bundle - Version 0.1.7", "color: #ff9800; font-weight: bold;", "color: default;");
+    console.log("%c[SNMP Network Map] %cInitializing card bundle - Version 0.1.16", "color: #ff9800; font-weight: bold;", "color: default;");
     this.attachShadow({ mode: "open" });
     this._hass = null;
     this._config = null;
@@ -2058,8 +2058,9 @@ class SnmpNetworkManagerCard extends HTMLElement {
       // force a full re-place that moves the path on churn; the L2 limit itself
       // still flags any real violation in every layout.
       const chainPen = (c, skipCliff) => {
+        // build() sizes X/Y at exactly ids.length and place() only writes
+        // idx-mapped slots, so there is nothing beyond ids to clear here.
         const C = build(c.theta, c.U, null, c.fork, c.shift, 0);
-        for (let k = ids.length; k < C.X.length; k++) C.X[k] = undefined;
         const r = score(C, c.theta, c.U, c.shift, 1);
         return skipCliff ? r.pen - (r.br.clearHard || 0) : r.pen;
       };
@@ -2087,10 +2088,24 @@ class SnmpNetworkManagerCard extends HTMLElement {
         // leaf shifts later indices, which used to misassign every stored
         // position and move the path on room churn; new ids keep their
         // parametric-build slots.
-        if (hit.pos) ids.forEach((id, k) => {
-          const p = hit.pos[id];
-          if (p && Number.isFinite(p[0]) && Number.isFinite(p[1])) { best.C.X[k] = p[0]; best.C.Y[k] = p[1]; }
-        });
+        if (hit.pos) {
+          const built = ids.map((id, k) => [best.C.X[k], best.C.Y[k]]);
+          ids.forEach((id, k) => {
+            const p = hit.pos[id];
+            if (p && Number.isFinite(p[0]) && Number.isFinite(p[1])) { best.C.X[k] = p[0]; best.C.Y[k] = p[1]; }
+          });
+          // CP3 r4: when nothing is held (fixed unset) the restored positions
+          // are pinned by nothing else, so re-score them through the same
+          // +1000 gate used for candidates; a stale restore falls back to the
+          // fresh parametric build above, which the gate already accepted. A
+          // small S shift on client churn still passes and keeps reusing.
+          if (!(fixed && fixed.size) && Number.isFinite(hit.chainPen)) {
+            const r = score(best.C, hit.theta, hit.U, hit.shift, 1);
+            if (r.pen - (r.br.clearHard || 0) > hit.chainPen + 1000) {
+              ids.forEach((id, k) => { best.C.X[k] = built[k][0]; best.C.Y[k] = built[k][1]; });
+            }
+          }
+        }
       }
       if (!best) {
       const shifts = [{ d: 0, a: 0 }];
@@ -2219,6 +2234,11 @@ class SnmpNetworkManagerCard extends HTMLElement {
         }
         best = cur;
       }
+      // CP3 r4: take this key out first, so that when it is also the oldest key
+      // the size cap below evicts a different key instead of dropping this
+      // key's own candidate list.
+      const prev = this._segCache.get(cacheKey);
+      this._segCache.delete(cacheKey);
       if (this._segCache.size >= 16) this._segCache.delete(this._segCache.keys().next().value);
       // CP3 r3: keep earlier placements under the same key (at most 4, oldest
       // dropped) so the reuse above can heal back when a churn reverses.
@@ -2227,10 +2247,8 @@ class SnmpNetworkManagerCard extends HTMLElement {
         sSide: best.sSide, rot: best.rot, pen: best.pen, sides: best.sides, chainPen: chainPen(best, true),
         n: fixed && fixed.size ? fixed.size : -1,
         pos: Object.fromEntries(ids.map((id, k) => [id, [best.C.X[k], best.C.Y[k]]])) };
-      const prev = this._segCache.get(cacheKey);
       const list = Array.isArray(prev) ? prev.concat([entry]) : (prev ? [prev, entry] : [entry]);
       while (list.length > 4) list.shift();
-      this._segCache.delete(cacheKey);
       this._segCache.set(cacheKey, list);
       }
       if (this._segCtx && this._segCtx.params && best && Number.isFinite(best.theta)) {
