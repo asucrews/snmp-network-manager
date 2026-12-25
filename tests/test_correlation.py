@@ -2,9 +2,14 @@ import os
 import sys
 import types
 import unittest
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+
+topology_mod = None
+find_correlated_device = None
+get_all_device_entities = None
+resolve_device_state = None
 
 # Mock voluptuous
 mock_vol = MagicMock()
@@ -12,7 +17,7 @@ mock_vol.Required = lambda x, **kwargs: x
 mock_vol.Optional = lambda x, **kwargs: x
 mock_vol.Any = lambda *x, **kwargs: MagicMock()
 mock_vol.Coerce = lambda x: x
-sys.modules['voluptuous'] = mock_vol
+sys.modules.setdefault('voluptuous', mock_vol)
 
 # Define mock classes to put in sys.modules before any imports
 class MockHomeAssistant:
@@ -86,26 +91,36 @@ ha_helpers_dispatcher.async_dispatcher_connect = MagicMock()
 ha_helpers_ep = types.ModuleType("homeassistant.helpers.entity_platform")
 ha_helpers_ep.AddEntitiesCallback = MagicMock
 
-sys.modules['homeassistant'] = ha
-sys.modules['homeassistant.core'] = ha_core
-sys.modules['homeassistant.components'] = ha_components
-sys.modules['homeassistant.components.websocket_api'] = ha_components_ws
-sys.modules['homeassistant.components.http'] = ha_components_http
-sys.modules['homeassistant.components.device_tracker'] = ha_components_dt
-sys.modules['homeassistant.config_entries'] = ha_config_entries
-sys.modules['homeassistant.helpers'] = ha_helpers
-sys.modules['homeassistant.helpers.device_registry'] = ha_helpers_dr
-sys.modules['homeassistant.helpers.entity_registry'] = ha_helpers_er
-sys.modules['homeassistant.helpers.storage'] = ha_helpers_storage
-sys.modules['homeassistant.helpers.config_validation'] = ha_helpers_cv
-sys.modules['homeassistant.helpers.dispatcher'] = ha_helpers_dispatcher
-sys.modules['homeassistant.helpers.entity_platform'] = ha_helpers_ep
+# Guarded like every other test file: whichever module installs the
+# shared Home Assistant stubs first wins for the whole process. The
+# tests below bind through the imported topology module, so this file
+# passes in any load order.
+if 'homeassistant' not in sys.modules:
+    sys.modules['homeassistant'] = ha
+    sys.modules['homeassistant.core'] = ha_core
+    sys.modules['homeassistant.components'] = ha_components
+    sys.modules['homeassistant.components.websocket_api'] = ha_components_ws
+    sys.modules['homeassistant.components.http'] = ha_components_http
+    sys.modules['homeassistant.components.device_tracker'] = ha_components_dt
+    sys.modules['homeassistant.config_entries'] = ha_config_entries
+    sys.modules['homeassistant.helpers'] = ha_helpers
+    sys.modules['homeassistant.helpers.device_registry'] = ha_helpers_dr
+    sys.modules['homeassistant.helpers.entity_registry'] = ha_helpers_er
+    sys.modules['homeassistant.helpers.storage'] = ha_helpers_storage
+    sys.modules['homeassistant.helpers.config_validation'] = ha_helpers_cv
+    sys.modules['homeassistant.helpers.dispatcher'] = ha_helpers_dispatcher
+    sys.modules['homeassistant.helpers.entity_platform'] = ha_helpers_ep
 
-from custom_components.snmp_network_manager.topology import (  # noqa: E402
-    find_correlated_device,
-    get_all_device_entities,
-    resolve_device_state,
-)
+
+def setUpModule():
+    global topology_mod, find_correlated_device, get_all_device_entities
+    global resolve_device_state
+    from custom_components.snmp_network_manager import topology as _topology_mod  # noqa: E402
+
+    topology_mod = _topology_mod
+    find_correlated_device = _topology_mod.find_correlated_device
+    get_all_device_entities = _topology_mod.get_all_device_entities
+    resolve_device_state = _topology_mod.resolve_device_state
 
 class MockDevice:
     def __init__(self, id, name, connections=None, identifiers=None, manufacturer=None, model=None, composite_device_id=None, composite_primary_config_entry=None):
@@ -142,19 +157,38 @@ class TestCorrelation(unittest.TestCase):
         self.devices = MockDeviceRegistryItems()
         self.entities = {}
         
-        # Configure registry mocks
+        # Configure the registry mocks the imported topology module
+        # actually uses (whichever test module installed the shared HA
+        # stubs first), with cleanup so nothing leaks into other files.
         self.dev_reg = MagicMock()
         self.dev_reg.devices = self.devices
         self.dev_reg.async_get = lambda dev_id: self.devices.get(dev_id)
         self.dev_reg.async_get_devices_for_composite_device_id = lambda comp_id: [d for d in self.devices.values() if getattr(d, 'composite_device_id', None) == comp_id or d.id == comp_id]
-        mock_dr.async_get.return_value = self.dev_reg
-        
+
         self.ent_reg = MagicMock()
         self.ent_reg.entities = self.entities
         self.ent_reg.async_get = lambda ent_id: self.entities.get(ent_id)
         self.ent_reg.async_entries_for_device = lambda did, include_disabled_entities=False: [e for e in self.entities.values() if e.device_id == did]
-        mock_er.async_entries_for_device = lambda ent_reg, did, include_disabled_entities=False: [e for e in self.entities.values() if e.device_id == did]
-        mock_er.async_get.return_value = self.ent_reg
+        for patcher in (
+            patch.object(
+                topology_mod.dr, "async_get", return_value=self.dev_reg
+            ),
+            patch.object(
+                topology_mod.er, "async_get", return_value=self.ent_reg
+            ),
+            patch.object(
+                topology_mod.er,
+                "async_entries_for_device",
+                side_effect=lambda ent_reg, did,
+                include_disabled_entities=False: [
+                    e for e in self.entities.values()
+                    if e.device_id == did
+                ],
+            ),
+            patch.object(topology_mod, "Store", MockStore),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
     def test_correlation_by_mac_connection(self):
         # Device with MAC connection
@@ -615,7 +649,7 @@ class TestCorrelation(unittest.TestCase):
         wifi_tracker_dev = MockDevice(
             id="laptop_wifi_dev",
             name="Amy Worklaptop",
-            connections={(mock_dr.CONNECTION_NETWORK_MAC, "40:c7:3c:45:d5:71")},
+            connections={(topology_mod.dr.CONNECTION_NETWORK_MAC, "40:c7:3c:45:d5:71")},
             identifiers={("unifi", "40:c7:3c:45:d5:71")},
         )
         self.devices["laptop_wifi_dev"] = wifi_tracker_dev
