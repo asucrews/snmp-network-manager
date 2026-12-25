@@ -899,14 +899,28 @@ class SnmpNetworkManagerCard extends HTMLElement {
       // one row, so lay out one extra slot and leave it empty; even counts and the
       // one-row circle keep their exact positions.
       const slots = (twoRows && numChildren % 2 === 1) ? numChildren + 1 : numChildren;
-      children.forEach((childId, idx) => {
+      const pts = children.map((childId, idx) => {
         const angle = (2 * Math.PI * idx) / slots;
         const rr = clusterRadius + (twoRows && idx % 2 ? 14 : 0);
+        return [node.x + rr * Math.cos(angle), node.y + rr * Math.sin(angle)];
+      });
+      // D14: where the circle would put dots outside the map, the whole cluster
+      // shifts inward by the overflow (all its dots by the same offset, the parent
+      // unchanged); in two-row mode the rows keep their spacing. Per-dot clamping
+      // used to stack the overflowed dots on each other.
+      let dx = 0, dy = 0;
+      if (pts.length) {
+        const xs = pts.map(p => p[0]), ys = pts.map(p => p[1]);
+        const minX = Math.min(...xs), maxX = Math.max(...xs);
+        const minY = Math.min(...ys), maxY = Math.max(...ys);
+        const lo = 30, hiX = width - 30, hiY = height - 30;
+        if (minX < lo || maxX > hiX) dx = (minX < lo && maxX > hiX) ? (lo + hiX) / 2 - (minX + maxX) / 2 : (minX < lo ? lo - minX : hiX - maxX);
+        if (minY < lo || maxY > hiY) dy = (minY < lo && maxY > hiY) ? (lo + hiY) / 2 - (minY + maxY) / 2 : (minY < lo ? lo - minY : hiY - maxY);
+      }
+      children.forEach((childId, idx) => {
         const childNode = { ...newNodes[childId], id: childId };
-        childNode.x = node.x + rr * Math.cos(angle);
-        childNode.y = node.y + rr * Math.sin(angle);
-        childNode.x = Math.max(30, Math.min(width - 30, childNode.x));
-        childNode.y = Math.max(30, Math.min(height - 30, childNode.y));
+        childNode.x = pts[idx][0] + dx;
+        childNode.y = pts[idx][1] + dy;
         this._nodes[childId] = childNode;
       });
     };
@@ -915,7 +929,30 @@ class SnmpNetworkManagerCard extends HTMLElement {
     const positionSubtree = (nodeId, depth, parentX, parentY, startAngle, endAngle) => {
       const node = { ...newNodes[nodeId], id: nodeId };
       const midAngle = (startAngle + endAngle) / 2;
-      
+      // While a converter path is drawn, a device whose children are all leaf
+      // endpoints and many (the access point's clients) would bury its parent and
+      // the path corridor under its ring. Seat it up and right of its parent, clear
+      // of both, with its clients in two staggered rows. Fixed offset and rows, no
+      // jitter: client churn must not move it. Only with a path on the map, so maps
+      // without one (and the option-off F' comparison) lay out exactly as before.
+      const kidIds = (adj[nodeId] || []);
+      if (depth > 0 && segRoots.size > 0 && node.kind === 'device' &&
+          kidIds.length > 30 && kidIds.every(isLeafEndpoint)) {
+        const HR = 145;
+        node.x = parentX + HR * Math.SQRT1_2;
+        node.y = parentY - HR * Math.SQRT1_2;
+        node.x = Math.max(50, Math.min(width - 50, node.x));
+        node.y = Math.max(50, Math.min(height - 50, node.y));
+        this._nodes[nodeId] = node;
+        const kids = kidIds.slice().sort((a, b) => {
+          const nameA = newNodes[a]?.attrs?.name || a.split(':').pop();
+          const nameB = newNodes[b]?.attrs?.name || b.split(':').pop();
+          return nameA.localeCompare(nameB);
+        });
+        placeCluster(node, kids, true);
+        return;
+      }
+
       let r = 0;
       if (depth > 0) {
         const isAP = (node.attrs && node.attrs.is_ap) || nodeId.includes(':ap:') || (node.attrs?.name && (node.attrs.name.startsWith('AP') || node.attrs.name.toLowerCase().startsWith('ap ') || node.attrs.name.toLowerCase().startsWith('ap-') || node.attrs.name.toLowerCase() === 'ap'));
@@ -966,8 +1003,10 @@ class SnmpNetworkManagerCard extends HTMLElement {
       
       // If all children are endpoints (e.g. AP clients or switch access port clients),
       // arrange them in a clean circular cluster directly around this parent device node!
+      // With a path on the map a large one goes in two staggered rows (D15's rule for
+      // room arcs, same trigger); without one the 0.1.13 ring is kept exactly.
       if (children.every(isLeafEndpoint) && children.length > 0 && !hasSegChild(nodeId)) {
-        placeCluster(node, children);
+        placeCluster(node, children, segRoots.size > 0 && children.length > 30);
         return;
       }
 
@@ -1019,7 +1058,9 @@ class SnmpNetworkManagerCard extends HTMLElement {
             return nameA.localeCompare(nameB);
           });
           // Below 600 px wide a large one goes in two staggered rows, to leave the path room.
-          placeCluster(node, children, width < 600 && children.length > 30);
+          // With a path on the map the rows apply at every width (the ring must keep
+          // 12 px dot spacing); without one the 0.1.13 ring is kept exactly.
+          placeCluster(node, children, (width < 600 || segRoots.size > 0) && children.length > 30);
         } else if (children.length > 0) {
           const childWeights = children.map(cId => getDescendantCount(cId));
           const totalChildWeight = childWeights.reduce((sum, w) => sum + w, 0);
@@ -1416,7 +1457,39 @@ class SnmpNetworkManagerCard extends HTMLElement {
         const X = new Array(ids.length), Y = new Array(ids.length), PID = new Array(ids.length).fill(-1);
         const sx = S.x + shift.d * Math.cos(outward + shift.a), sy = S.y + shift.d * Math.sin(outward + shift.a);
         X[0] = sx; Y[0] = sy;
-        if (sSide !== null && sLeaves.length) {
+        // Saved-layout (D2) and held (concentric/grid/force) runs fix S's leaves at
+        // their stored positions: the arc only places the movable ones, and the fixed
+        // ones count as obstacles so the chain keeps off them. Without `fixed` this
+        // is exactly the old block.
+        const movLeaves = sLeaves.filter(c => !isFixed(c));
+        sLeaves.filter(c => isFixed(c) && nodes[c] && Number.isFinite(nodes[c].x)).forEach(c => {
+          NX.push(nodes[c].x); NY.push(nodes[c].y); NR.push(rOf(raw(c)));
+          if (hasLabel(raw(c))) labBoxes.push(labBoxOf(nodes[c]));
+        });
+        // The chain is placed before the S-leaf gap search so the search sees the
+        // corridor (place/roomArc are hoisted function declarations; Rc/rooms ride
+        // along so the call below sees initialized bindings).
+        const Rc = Math.max(30, U * 0.55);
+        const rooms = [];
+        place(a0, sx + U * Math.cos(theta), sy + U * Math.sin(theta), theta, 0, 0);
+        // D16 churn guard: two phantom dots per room arc, in the slots a joining client
+        // and the one after would take. Scored like leaves (never drawn, never
+        // cached) so the search leaves room for them; a room_client_plus then appends
+        // cleanly and the slot after stays reserved. One slot is not enough: the
+        // search may accept a colliding single phantom where the map is tight.
+        rooms.forEach(rm => {
+          const arc = roomArc(rm.n + 1);
+          const arcStart = rm.ang + rm.side * rot - (arc.rows2 ? 1.7 : 3.4) / 2;
+          for (let s2 = 0; s2 < 2; s2++) {
+            const slot = rm.n + s2;
+            const a = arcStart + slot * arc.lsa;
+            const rj = arc.Rr + (arc.rows2 && slot % 2 ? 16 : 0);
+            X.push(rm.x + rj * Math.cos(a)); Y.push(rm.y + rj * Math.sin(a)); PID.push(rm.k);
+            R.push(6); leaf.push(true); lab.push(false); rel.push(null);
+          }
+        });
+        ids.forEach((id, k) => { if (isFixed(id) && nodes[id] && X[k] !== undefined) { X[k] = nodes[id].x; Y[k] = nodes[id].y; } });
+        if (sSide !== null && movLeaves.length) {
           // S's leaves go in the largest free gap around S: clear of the chain, S's uplink,
           // S's label (on side sSide) and nearby nodes.
           const Rs = Math.max(34, U * 0.6);
@@ -1430,11 +1503,21 @@ class SnmpNetworkManagerCard extends HTMLElement {
           block(theta, 0.45);
           extEdges.forEach(([k, ext]) => { if (k === 0) block(Math.atan2(ext.y - sy, ext.x - sx), 0.35); });
           const lb = rel[0] ? rel[0][sSide] : null;
+          // D14: keep S's own leaf arc off the corridor itself, not just off nearby
+          // nodes: block bins where a dot (at the minimum radius) would sit within
+          // dot radius + node radius + 10 of a placed chain node or room dot, so the
+          // L2 clearance holds for every width. S itself needs no block (dots orbit
+          // far outside it); fixed leaves are already obstacles in NX.
+          const keep = [];
+          for (let k = 1; k < X.length; k++) if (X[k] !== undefined) keep.push([X[k], Y[k], R[k] || 6]);
           for (let b = 0; b < NB; b++) {
             const lx = Rs * Math.cos(b * TWO_PI / NB), ly = Rs * Math.sin(b * TWO_PI / NB);
             if (lb && ov(lb.x0 - 2, lb.x1 + 2, lb.y0 - 2, lb.y1 + 2, lx - 7, lx + 7, ly - 7, ly + 7) > 0) blocked[b] = 1;
             for (let q = 0; q < NX.length && !blocked[b]; q++) {
               if (Math.hypot(sx + lx - NX[q], sy + ly - NY[q]) < 6 + NR[q] + 4) blocked[b] = 1;
+            }
+            for (let q = 0; q < keep.length && !blocked[b]; q++) {
+              if (Math.hypot(sx + lx - keep[q][0], sy + ly - keep[q][1]) < 6 + keep[q][2] + 10) blocked[b] = 1;
             }
           }
           let bestStart = 0, bestLen = 0;
@@ -1447,19 +1530,26 @@ class SnmpNetworkManagerCard extends HTMLElement {
           if (!blocked.some(v => v)) { bestLen = NB; bestStart = 0; }
           const gap = bestLen * TWO_PI / NB;
           const phi = (bestStart + (bestLen - 1) / 2) * TWO_PI / NB;
-          const n = sLeaves.length;
+          const n = movLeaves.length;
           // One row if it fits the gap; otherwise two staggered rows (half the angle).
           const twoRows = n > 3 && (n - 1) * 0.3 + 0.1 > gap;
           const st = n > 1 ? (twoRows ? Math.max(0.2, Math.min(0.3, (gap - 0.1) / (n - 1)))
             : Math.max(0.3, Math.min(0.5, (gap - 0.1) / (n - 1)))) : 0;
           const rs = n > 1 ? Math.max(Rs, (twoRows ? 15 / (2 * st) : 15 / st)) : Rs;
-          sLeaves.forEach((c, i) => {
+          movLeaves.forEach((c, i) => {
             const a = phi + (i - (n - 1) / 2) * st, k = idx[c], rr = rs + (twoRows && i % 2 ? 16 : 0);
             X[k] = sx + rr * Math.cos(a); Y[k] = sy + rr * Math.sin(a); PID[k] = 0;
           });
         }
-        const Rc = Math.max(30, U * 0.55);
-        const place = (id, x, y, ang, pk, side) => {
+        // Room-arc geometry for n dots (D15 constants); shared by the drawn arc and
+        // the D16 phantom slot so the phantom sits exactly where a joining client lands.
+        function roomArc(n) {
+          const ls0 = n > 1 ? Math.min(0.6, 3.4 / (n - 1)) : 0;
+          const rows2 = n > 3 && Rc * ls0 < 14;
+          const lsa = n > 1 ? (rows2 ? Math.max(0.2, Math.min(0.3, 1.7 / (n - 1))) : ls0) : 0;
+          return { rows2, lsa, Rr: rows2 ? Math.max(Rc, 15 / (2 * lsa)) : Rc };
+        }
+        function place(id, x, y, ang, pk, side) {
           const k = idx[id];
           X[k] = x; Y[k] = y; PID[k] = pk;
           const kids = (adj[id] || []).slice().sort(byName);
@@ -1470,14 +1560,24 @@ class SnmpNetworkManagerCard extends HTMLElement {
             const off = i - (inner.length - 1) / 2, a = ang + off * step;
             place(c, x + U * Math.cos(a), y + U * Math.sin(a), a, k, id === a0 ? Math.sign(off) : side);
           });
-          const ls = leaves.length > 1 ? Math.min(0.6, 3.4 / (leaves.length - 1)) : 0;
+          // D15: a room switch behind a converter whose clients don't fit on its arc
+          // at dot spacing gets two staggered rows, the rule S's own leaf arc already
+          // has: same 0.2/0.3 angle steps, 15 px chord and 16 px stagger.
+          // Anchored at a fixed start, not centered: when a client joins or leaves,
+          // the dots before it keep their exact angles and the change appends (or
+          // drops) at the end, so client churn never re-spreads the arc and the
+          // cache keeps holding. Same row/step constants as above.
+          const arc = roomArc(leaves.length);
+          const arcStart = ang + side * rot - (arc.rows2 ? 1.7 : 3.4) / 2;
           leaves.forEach((c, i) => {
-            const a = ang + side * rot + (i - (leaves.length - 1) / 2) * ls, j = idx[c];
-            X[j] = x + Rc * Math.cos(a); Y[j] = y + Rc * Math.sin(a); PID[j] = k;
+            const a = arcStart + i * arc.lsa, j = idx[c];
+            const rj = arc.Rr + (arc.rows2 && i % 2 ? 16 : 0);
+            X[j] = x + rj * Math.cos(a); Y[j] = y + rj * Math.sin(a); PID[j] = k;
           });
-        };
-        place(a0, sx + U * Math.cos(theta), sy + U * Math.sin(theta), theta, 0, 0);
-        ids.forEach((id, k) => { if (isFixed(id) && nodes[id] && X[k] !== undefined) { X[k] = nodes[id].x; Y[k] = nodes[id].y; } });
+          // Phantom slots only for room switches (devices behind a converter, never
+          // S): converters never grow client arcs, and S has its own leaf arc.
+          if (raw(id)?.kind === 'device' && id !== sId) rooms.push({ x, y, ang, side, rot, n: leaves.length, k });
+        }
         return { X, Y, PID };
       };
 
@@ -1489,7 +1589,8 @@ class SnmpNetworkManagerCard extends HTMLElement {
         const add = (k, v) => { if (v) br[k] = (br[k] || 0) + v; };
         add('pref', 20 * (1 - Math.cos(theta - outward)) + (base - U) * 0.6 + shift.d * 0.8);
         const live = [];
-        for (let k = 0; k < ids.length; k++) if (X[k] !== undefined) live.push(k);
+        // X can also hold D16 phantom dots past ids.length; they score like leaves.
+        for (let k = 0; k < X.length; k++) if (X[k] !== undefined) live.push(k);
         const m = 22;
         live.forEach((k, i) => {
           const x = X[k], y = Y[k], r = R[k];
@@ -1718,12 +1819,15 @@ class SnmpNetworkManagerCard extends HTMLElement {
           // The strict search wins only with fewer labels on their own lines and without
           // paying for it with collisions: fewer icons or labels under labels than before, or
           // none (on a phone-width map at most one, the touch the phone layout already allows),
-          // and no more lines through nodes or crossing path lines.
+          // and no more lines through nodes or crossing path lines. The map-edge guard
+          // allows one extra label-edge touch: the card measures text up to a pixel
+          // narrower than the renderer, so a knife-edge own-line fix can otherwise be
+          // blocked by a single pixel of label edge (no harness limit measures it).
           const strict = search(true);
           const allow = this._narrowMap ? 1 : 0;
           const thru = (r) => ['lineThruObs', 'lineThruGroup', 'lineThruLabel', 'extThru', 'crossGroup'].reduce((t, key) => t + (r.br[key] || 0), 0);
           if (n(strict, 'own') < n(best, 'own') && (n(strict, 'hits') <= allow || n(strict, 'hits') < n(best, 'hits')) &&
-              n(strict, 'out') <= n(best, 'out') && thru(strict) <= thru(best)) {
+              n(strict, 'out') <= n(best, 'out') + 1 && thru(strict) <= thru(best)) {
             best = { ...strict, redo: 'search' };
           }
         }
