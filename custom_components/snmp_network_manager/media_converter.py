@@ -301,6 +301,13 @@ def _is_number(value) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
+def _same_port(a, b) -> bool:
+    # The rows and the trunk key come from different resolution paths,
+    # so the compare is stripped and case-insensitive, as in the
+    # own-trunk-edge rule.
+    return str(a or "").strip().lower() == str(b or "").strip().lower()
+
+
 def _converter_fresh(stored_nodes, nid, switch_id, port) -> bool:
     """True when the converter was last seen on this trunk after any move.
 
@@ -316,7 +323,7 @@ def _converter_fresh(stored_nodes, nid, switch_id, port) -> bool:
         isinstance(hit, (list, tuple))
         and len(hit) >= 2
         and hit[0] == switch_id
-        and hit[1] == port
+        and _same_port(hit[1], port)
         for hit in seen_on
     ):
         return False

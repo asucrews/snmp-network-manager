@@ -245,7 +245,7 @@ class TestCorrelation(unittest.TestCase):
         child_dev = MockDevice(
             "child_dev",
             "Hallway 1",
-            identifiers={("snmp_network_manager", "78:1c:3c:d0:21:b4"), ("xsense", "SERIAL123")},
+            identifiers={("snmp_network_manager", "02:00:00:00:00:b4"), ("xsense", "SERIAL123")},
             manufacturer="X-Sense",
             model="SC07-WX",
             composite_device_id="comp_123",
@@ -273,7 +273,7 @@ class TestCorrelation(unittest.TestCase):
         self.entities[battery_ent.entity_id] = battery_ent
         
         # Correlating by MAC should return the primary device with entities
-        res = find_correlated_device(self.hass, "78:1c:3c:d0:21:b4", "10.0.12.155", "Hallway 1")
+        res = find_correlated_device(self.hass, "02:00:00:00:00:b4", "10.0.12.155", "Hallway 1")
         self.assertEqual(res.id, "primary_dev")
         
         # And get_all_device_entities should include entities from primary_dev
@@ -649,15 +649,15 @@ class TestCorrelation(unittest.TestCase):
         wifi_tracker_dev = MockDevice(
             id="laptop_wifi_dev",
             name="Amy Worklaptop",
-            connections={(topology_mod.dr.CONNECTION_NETWORK_MAC, "40:c7:3c:45:d5:71")},
-            identifiers={("unifi", "40:c7:3c:45:d5:71")},
+            connections={(topology_mod.dr.CONNECTION_NETWORK_MAC, "02:00:00:00:00:71")},
+            identifiers={("unifi", "02:00:00:00:00:71")},
         )
         self.devices["laptop_wifi_dev"] = wifi_tracker_dev
         tracker_ent = MockEntity(
             "device_tracker.usintalphdb4n94",
             "laptop_wifi_dev",
             "unifi",
-            "40:c7:3c:45:d5:71",
+            "02:00:00:00:00:71",
         )
         self.entities[tracker_ent.entity_id] = tracker_ent
 
@@ -668,16 +668,16 @@ class TestCorrelation(unittest.TestCase):
         self.hass.states.async_all.return_value = [mock_state]
 
         # Wi-Fi NIC matches its own tracker cleanly
-        self.assertFalse(has_conflicting_mac(wifi_tracker_dev, "40C73C45D571"))
+        self.assertFalse(has_conflicting_mac(wifi_tracker_dev, "020000000071"))
         matched_wifi = find_correlated_device(
-            self.hass, "40:C7:3C:45:D5:71", "10.0.12.231", "Amy Worklaptop"
+            self.hass, "02:00:00:00:00:71", "10.0.12.231", "Amy Worklaptop"
         )
         self.assertEqual(matched_wifi, wifi_tracker_dev)
 
         # Wired NIC with a different MAC must NOT cross-bind to the Wi-Fi tracker by name or IP
-        self.assertTrue(has_conflicting_mac(wifi_tracker_dev, "D4A2CD1F88A6"))
+        self.assertTrue(has_conflicting_mac(wifi_tracker_dev, "020000000088"))
         matched_wired = find_correlated_device(
-            self.hass, "D4:A2:CD:1F:88:A6", "10.0.12.231", "Amy Worklaptop"
+            self.hass, "02:00:00:00:00:88", "10.0.12.231", "Amy Worklaptop"
         )
         self.assertIsNone(matched_wired)
 
@@ -688,9 +688,9 @@ class TestCorrelation(unittest.TestCase):
             identifiers={("mobile_app", "uuid_123456")},
         )
         self.devices["cloud_laptop_dev"] = cloud_dev
-        self.assertFalse(has_conflicting_mac(cloud_dev, "D4A2CD1F88A6"))
+        self.assertFalse(has_conflicting_mac(cloud_dev, "020000000088"))
         matched_cloud = find_correlated_device(
-            self.hass, "D4:A2:CD:1F:88:A6", "Unknown", "Cloud Worklaptop"
+            self.hass, "02:00:00:00:00:88", "Unknown", "Cloud Worklaptop"
         )
         self.assertEqual(matched_cloud, cloud_dev)
 
@@ -870,17 +870,17 @@ class TestCorrelation(unittest.TestCase):
         self.assertFalse(is_aruba_instant_device("Cisco IOS-XE", ".1.3.6.1.4.1.9.1.2694"))
 
         aps, clients = parse_aruba_instant_tables(
-            [(f"{OID_ARUBA_AI_AP_MAC}.1", b"\xbc\x9f\xe4\xc7\xa4\x08")],
+            [(f"{OID_ARUBA_AI_AP_MAC}.1", b"\x02\x00\x00\x00\x00\x41")],
             [(f"{OID_ARUBA_AI_AP_NAME}.1", "Aruba Main")],
             [(f"{OID_ARUBA_AI_AP_IP}.1", "192.168.84.41")],
-            [(f"{OID_ARUBA_AI_CLIENT_MAC}.10.20.30.163.216.101", b"\x0a\x14\x1e\xa3\xd8\x65")],
-            [(f"{OID_ARUBA_AI_CLIENT_IP}.10.20.30.163.216.101", "192.168.84.101")],
-            [(f"{OID_ARUBA_AI_CLIENT_AP_IP}.10.20.30.163.216.101", "192.168.84.41")],
-            [(f"{OID_ARUBA_AI_CLIENT_NAME}.10.20.30.163.216.101", "iphone-living")],
+            [(f"{OID_ARUBA_AI_CLIENT_MAC}.2.0.0.0.0.97", b"\x02\x00\x00\x00\x00\x61")],
+            [(f"{OID_ARUBA_AI_CLIENT_IP}.2.0.0.0.0.97", "192.168.84.101")],
+            [(f"{OID_ARUBA_AI_CLIENT_AP_IP}.2.0.0.0.0.97", "192.168.84.41")],
+            [(f"{OID_ARUBA_AI_CLIENT_NAME}.2.0.0.0.0.97", "iphone-living")],
         )
         self.assertIn("192.168.84.41", aps)
-        self.assertIn("0A141EA3D865", clients)
-        self.assertEqual(clients["0A141EA3D865"]["ap_ip"], "192.168.84.41")
+        self.assertIn("020000000061", clients)
+        self.assertEqual(clients["020000000061"]["ap_ip"], "192.168.84.41")
 
         # Full TopologyEngine test: Catalyst C9200L + Aruba Master (.41) + Aruba Member (.43)
         class FakeArubaClient:
@@ -892,8 +892,8 @@ class TestCorrelation(unittest.TestCase):
                 if oid == OID_BASE_MAC:
                     return {
                         "cat": "AA:00:00:00:00:01",
-                        "ap_main": "BC:9F:E4:C7:A4:08",
-                        "ap_tv": "BC:9F:E4:C7:9F:0A",
+                        "ap_main": "02:00:00:00:00:41",
+                        "ap_tv": "02:00:00:00:00:43",
                     }[self.role]
                 if oid == "1.3.6.1.2.1.1.1.0":
                     if self.role == "cat":
@@ -916,8 +916,8 @@ class TestCorrelation(unittest.TestCase):
                         ]
                     if oid == OID_LLDP_REM_CHASSIS_ID:
                         return [
-                            (f"{OID_LLDP_REM_CHASSIS_ID}.0.2.18", b"\xbc\x9f\xe4\xc7\xa4\x08"),
-                            (f"{OID_LLDP_REM_CHASSIS_ID}.0.3.19", b"\xbc\x9f\xe4\xc7\x9f\x0a"),
+                            (f"{OID_LLDP_REM_CHASSIS_ID}.0.2.18", b"\x02\x00\x00\x00\x00\x41"),
+                            (f"{OID_LLDP_REM_CHASSIS_ID}.0.3.19", b"\x02\x00\x00\x00\x00\x43"),
                         ]
                     if oid == OID_LLDP_REM_SYS_CAP_ENABLED:
                         return [
@@ -927,17 +927,17 @@ class TestCorrelation(unittest.TestCase):
                     if oid == OID_Q_FDB_PORT:
                         # Both Wi-Fi clients seen on Catalyst uplink Gi1/0/2 + one misaligned bogus OID (8 suffix parts)
                         return [
-                            (f"{OID_Q_FDB_PORT}.1.10.20.30.163.216.101", "2"),
-                            (f"{OID_Q_FDB_PORT}.1.10.20.30.74.193.52", "2"),
-                            (f"{OID_Q_FDB_PORT}.1.99.228.249.240.160.10.20", "2"),
+                            (f"{OID_Q_FDB_PORT}.1.2.0.0.0.0.97", "2"),
+                            (f"{OID_Q_FDB_PORT}.1.2.0.0.0.0.98", "2"),
+                            (f"{OID_Q_FDB_PORT}.1.2.0.0.0.0.0.20", "2"),
                         ]
                     return []
 
                 if self.role == "ap_main":
                     if oid == OID_ARUBA_AI_AP_MAC:
                         return [
-                            (f"{OID_ARUBA_AI_AP_MAC}.1", b"\xbc\x9f\xe4\xc7\xa4\x08"),
-                            (f"{OID_ARUBA_AI_AP_MAC}.2", b"\xbc\x9f\xe4\xc7\x9f\x0a"),
+                            (f"{OID_ARUBA_AI_AP_MAC}.1", b"\x02\x00\x00\x00\x00\x41"),
+                            (f"{OID_ARUBA_AI_AP_MAC}.2", b"\x02\x00\x00\x00\x00\x43"),
                         ]
                     if oid == OID_ARUBA_AI_AP_NAME:
                         return [
@@ -951,23 +951,23 @@ class TestCorrelation(unittest.TestCase):
                         ]
                     if oid == OID_ARUBA_AI_CLIENT_MAC:
                         return [
-                            (f"{OID_ARUBA_AI_CLIENT_MAC}.10.20.30.163.216.101", b"\x0a\x14\x1e\xa3\xd8\x65"),
-                            (f"{OID_ARUBA_AI_CLIENT_MAC}.10.20.30.74.193.52", b"\x0a\x14\x1e\x4a\xc1\x34"),
+                            (f"{OID_ARUBA_AI_CLIENT_MAC}.2.0.0.0.0.97", b"\x02\x00\x00\x00\x00\x61"),
+                            (f"{OID_ARUBA_AI_CLIENT_MAC}.2.0.0.0.0.98", b"\x02\x00\x00\x00\x00\x62"),
                         ]
                     if oid == OID_ARUBA_AI_CLIENT_IP:
                         return [
-                            (f"{OID_ARUBA_AI_CLIENT_IP}.10.20.30.163.216.101", "192.168.84.101"),
-                            (f"{OID_ARUBA_AI_CLIENT_IP}.10.20.30.74.193.52", "192.168.84.102"),
+                            (f"{OID_ARUBA_AI_CLIENT_IP}.2.0.0.0.0.97", "192.168.84.101"),
+                            (f"{OID_ARUBA_AI_CLIENT_IP}.2.0.0.0.0.98", "192.168.84.102"),
                         ]
                     if oid == OID_ARUBA_AI_CLIENT_AP_IP:
                         return [
-                            (f"{OID_ARUBA_AI_CLIENT_AP_IP}.10.20.30.163.216.101", "192.168.84.41"),
-                            (f"{OID_ARUBA_AI_CLIENT_AP_IP}.10.20.30.74.193.52", "192.168.84.43"),
+                            (f"{OID_ARUBA_AI_CLIENT_AP_IP}.2.0.0.0.0.97", "192.168.84.41"),
+                            (f"{OID_ARUBA_AI_CLIENT_AP_IP}.2.0.0.0.0.98", "192.168.84.43"),
                         ]
                     if oid == OID_ARUBA_AI_CLIENT_NAME:
                         return [
-                            (f"{OID_ARUBA_AI_CLIENT_NAME}.10.20.30.163.216.101", "main-phone"),
-                            (f"{OID_ARUBA_AI_CLIENT_NAME}.10.20.30.74.193.52", "tv-tablet"),
+                            (f"{OID_ARUBA_AI_CLIENT_NAME}.2.0.0.0.0.97", "main-phone"),
+                            (f"{OID_ARUBA_AI_CLIENT_NAME}.2.0.0.0.0.98", "tv-tablet"),
                         ]
                 return []
 
@@ -990,12 +990,12 @@ class TestCorrelation(unittest.TestCase):
         nodes = snap["graph"]["nodes"]
         edges = snap["graph"]["edges"]
 
-        # Misaligned 8-part Q-BRIDGE OID must NOT create phantom endpoint E4:F9:F0:A0:0A:14
-        self.assertNotIn("endpoint:E4:F9:F0:A0:0A:14", nodes)
+        # Misaligned 8-part Q-BRIDGE OID must NOT create phantom endpoint 00:00:00:00:00:14
+        self.assertNotIn("endpoint:00:00:00:00:00:14", nodes)
 
         # Client 1 -> Aruba Main (.41), Client 2 -> Aruba TV Room (.43), both type == "wifi"
-        c1_edges = [e for e in edges if e.get("src") == "endpoint:0A:14:1E:A3:D8:65"]
-        c2_edges = [e for e in edges if e.get("src") == "endpoint:0A:14:1E:4A:C1:34"]
+        c1_edges = [e for e in edges if e.get("src") == "endpoint:02:00:00:00:00:61"]
+        c2_edges = [e for e in edges if e.get("src") == "endpoint:02:00:00:00:00:62"]
         self.assertEqual(len(c1_edges), 1)
         self.assertEqual(len(c2_edges), 1)
         self.assertEqual(c1_edges[0]["attrs"].get("type"), "wifi")

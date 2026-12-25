@@ -913,6 +913,33 @@ class TestFreshTrunkSighting(unittest.TestCase):
             self.assertEqual(via_edges(out), set())
             self.assertEqual(direct_room_lines(out), [SW_B, SW_C])
 
+    def test_fresh_row_port_compare_ignores_case_and_spaces(self):
+        # D3: the row-to-trunk port compare is stripped and
+        # case-insensitive, as in the view's own-trunk-edge compare.
+        for row_port in (" port1 ", "PORT1"):
+            snapshot, inputs = self._old_edge_fixture(False)
+            attrs = snapshot["graph"]["nodes"][A0_ID]["attrs"]
+            attrs["converter_seen_on"] = [[SW_A, row_port, 2500]]
+            # FDB proof through a live own trunk edge; the historical
+            # old-port edge is outranked when the row is fresh.
+            snapshot["graph"]["edges"].append({
+                "kind": "fdb",
+                "src": A0_ID,
+                "dst": SW_A,
+                "attrs": {"bridge_port": "Port1"},
+            })
+            out = media_converter.build_view(snapshot, inputs, True)
+            self.assertTrue(via_edges(out), row_port)
+            self.assertEqual(direct_room_lines(out), [])
+            self.assertEqual(
+                [
+                    e for e in out["graph"]["edges"]
+                    if e.get("src") == A0_ID and e.get("dst") == SW_B
+                    and not (e.get("attrs", {}) or {}).get("via")
+                ],
+                [],
+            )
+
     def test_elsewhere_older_is_fresh(self):
         snapshot, inputs = self._old_edge_fixture(False)
         snapshot["graph"]["nodes"][A0_ID]["attrs"][
