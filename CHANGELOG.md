@@ -5,10 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.1.16] - 2026-12-25
 
 ### 🐛 Fixed
-- 🗺️ **Whole-word gateway matching (`topology.py`)**: switch names, registry entries and sysDescr text that merely contain "gateway", "router" or "firewall" as part of a longer word (such as "Routers" or "RouterOS") no longer count as gateways by name; real routers are still detected through SNMP forwarding (`ip_forwarding`) and public-IP evidence, and Firewalla boxes through their brand token.
+- 🗺️ **Whole-word gateway matching (`topology.py`)**: switch names, registry entries and sysDescr text that merely contain "gateway", "router" or "firewall" as part of a longer word — a plural, compound, or a number attached (e.g. "Routers", "RouterOS", "Router1") — no longer count as gateways by name ("Router 1" with a space still matches); real routers are still detected through SNMP forwarding (`ip_forwarding`) and public-IP evidence, and Firewalla boxes through their brand token.
+- 🗺️ **Converter path in concentric, grid and force layouts (`snmp-network-manager-card.js`)**: concentric and grid draw each media-converter segment as one chain while every other node stays where those layouts put it, and force pins the placed chain while the simulation settles the rest around it. An area rename re-places the path with clean labels instead of reusing sides chosen for the old text; path nodes keep their clearance on wide maps and around saved layouts.
 
 ## [0.1.15] - 2026-12-24
 
