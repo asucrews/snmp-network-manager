@@ -761,7 +761,7 @@ class SnmpNetworkManagerCard extends HTMLElement {
     });
   }
 
-  _calculateClusteredLayout(newNodes, newEdges, width, height, skipSegments = false) {
+  _calculateClusteredLayout(newNodes, newEdges, width, height, skipSegments = false, freezeInfra = true) {
     const center_x = width / 2;
     const center_y = height / 2;
     const aspectRatio = width / height;
@@ -1107,6 +1107,48 @@ class SnmpNetworkManagerCard extends HTMLElement {
       });
     }
 
+    // D16: while a converter path is drawn, the shared infrastructure (S, access
+    // points and gateways with their subtrees) keeps its map positions across polls
+    // at the same size. Client churn otherwise reshuffles sectors and jitter, and the
+    // path would re-place over pixel noise. Only with a path on the map, so maps
+    // without one (and the option-off F-prime comparison) lay out exactly as before.
+    // (T12's concentric/grid pass uses its own held positions and bypasses this.)
+    if (segRoots.size > 0 && freezeInfra !== false) {
+      if (!this._infraPos) this._infraPos = new Map();
+      const infra = new Set();
+      segRoots.forEach(a0 => { const s = newNodes[a0]?.parentId; if (s && this._nodes[s]) infra.add(s); });
+      Object.keys(newNodes).forEach(id => {
+        const n = newNodes[id];
+        if (!n || infra.has(id) || segRoots.has(id)) return;
+        if ((n.attrs && n.attrs.is_ap) || (n.kind === 'device' && isGatewayNode(n, id))) {
+          const walk = (x) => {
+            if (infra.has(x) || segRoots.has(x) || !this._nodes[x]) return;
+            infra.add(x);
+            (adj[x] || []).forEach(walk);
+          };
+          walk(id);
+        }
+      });
+      const ikey = [...infra].sort().join(',') + '|' + Math.round(width) + 'x' + Math.round(height);
+      const kept = this._infraPos.get(ikey);
+      if (kept) {
+        kept.forEach((p, id) => { if (this._nodes[id]) { this._nodes[id].x = p[0]; this._nodes[id].y = p[1]; } });
+        // The access-point ring is deterministic from its parent: recompute it around
+        // the restored parent (same two-row rule as the tree pass).
+        infra.forEach(id => {
+          const n = this._nodes[id];
+          if (!n || !(n.attrs && n.attrs.is_ap)) return;
+          const kids = (adj[id] || []).slice().sort((a, b) => {
+            const nameA = newNodes[a]?.attrs?.name || a.split(':').pop();
+            const nameB = newNodes[b]?.attrs?.name || b.split(':').pop();
+            return nameA.localeCompare(nameB);
+          });
+          if (kids.length > 30 && kids.every(isLeafEndpoint)) placeCluster(n, kids, true);
+        });
+      } else {
+        this._infraPos.set(ikey, new Map([...infra].map(id => [id, [this._nodes[id].x, this._nodes[id].y]])));
+      }
+    }
     // Kept for a custom layout: segment nodes without a saved position are placed again
     // around the saved ones (see _calculateLayout).
     this._segCtx = segRoots.size > 0 ? { roots: [...segRoots], adj, rawNodes: newNodes, width, height } : null;
@@ -1438,6 +1480,12 @@ class SnmpNetworkManagerCard extends HTMLElement {
           y0: n.y + Math.min(...boxes.map(b => b.y0)), y1: n.y + Math.max(...boxes.map(b => b.y1)) };
       };
       const labBoxes = obs.filter(hasLabel).map(labBoxOf);
+      // Fixed S leaves (saved or held positions) count as obstacles so the chain
+      // keeps off them. Once per segment: build() below runs thousands of times.
+      sLeaves.filter(c => isFixed(c) && nodes[c] && Number.isFinite(nodes[c].x)).forEach(c => {
+        NX.push(nodes[c].x); NY.push(nodes[c].y); NR.push(rOf(raw(c)));
+        if (hasLabel(raw(c))) labBoxes.push(labBoxOf(nodes[c]));
+      });
       const nearSet = new Set(near.map(n => n.id));
       const obsEdges = [];
       const extEdges = [];
@@ -1458,14 +1506,10 @@ class SnmpNetworkManagerCard extends HTMLElement {
         const sx = S.x + shift.d * Math.cos(outward + shift.a), sy = S.y + shift.d * Math.sin(outward + shift.a);
         X[0] = sx; Y[0] = sy;
         // Saved-layout (D2) and held (concentric/grid/force) runs fix S's leaves at
-        // their stored positions: the arc only places the movable ones, and the fixed
-        // ones count as obstacles so the chain keeps off them. Without `fixed` this
-        // is exactly the old block.
+        // their stored positions: the arc only places the movable ones. The fixed ones
+        // were already added to the obstacle lists once per segment above (never here:
+        // build runs thousands of times and must not accumulate duplicates).
         const movLeaves = sLeaves.filter(c => !isFixed(c));
-        sLeaves.filter(c => isFixed(c) && nodes[c] && Number.isFinite(nodes[c].x)).forEach(c => {
-          NX.push(nodes[c].x); NY.push(nodes[c].y); NR.push(rOf(raw(c)));
-          if (hasLabel(raw(c))) labBoxes.push(labBoxOf(nodes[c]));
-        });
         // The chain is placed before the S-leaf gap search so the search sees the
         // corridor (place/roomArc are hoisted function declarations; Rc/rooms ride
         // along so the call below sees initialized bindings).
@@ -1477,6 +1521,9 @@ class SnmpNetworkManagerCard extends HTMLElement {
         // cached) so the search leaves room for them; a room_client_plus then appends
         // cleanly and the slot after stays reserved. One slot is not enough: the
         // search may accept a colliding single phantom where the map is tight.
+        // Per-build copies: the shared R/leaf/lab/rel below must never grow inside
+        // build (it runs thousands of times per search).
+        const RR = R.slice(), LL = leaf.slice(), BB = lab.slice(), EE = rel.slice();
         rooms.forEach(rm => {
           const arc = roomArc(rm.n + 1);
           const arcStart = rm.ang + rm.side * rot - (arc.rows2 ? 1.7 : 3.4) / 2;
@@ -1485,10 +1532,11 @@ class SnmpNetworkManagerCard extends HTMLElement {
             const a = arcStart + slot * arc.lsa;
             const rj = arc.Rr + (arc.rows2 && slot % 2 ? 16 : 0);
             X.push(rm.x + rj * Math.cos(a)); Y.push(rm.y + rj * Math.sin(a)); PID.push(rm.k);
-            R.push(6); leaf.push(true); lab.push(false); rel.push(null);
+            RR.push(6); LL.push(true); BB.push(false); EE.push(null);
           }
         });
         ids.forEach((id, k) => { if (isFixed(id) && nodes[id] && X[k] !== undefined) { X[k] = nodes[id].x; Y[k] = nodes[id].y; } });
+        const C = { X, Y, PID, R: RR, leaf: LL, lab: BB, rel: EE };
         if (sSide !== null && movLeaves.length) {
           // S's leaves go in the largest free gap around S: clear of the chain, S's uplink,
           // S's label (on side sSide) and nearby nodes.
@@ -1578,13 +1626,15 @@ class SnmpNetworkManagerCard extends HTMLElement {
           // S): converters never grow client arcs, and S has its own leaf arc.
           if (raw(id)?.kind === 'device' && id !== sId) rooms.push({ x, y, ang, side, rot, n: leaves.length, k });
         }
-        return { X, Y, PID };
+        return C;
       };
 
       // stage: 1 = chain only (no S leaves), 2 = + label room check, 3 = + label sides.
       // strict: labels may not touch their own lines at all and may use all 16 sides.
       const score = (C, theta, U, shift, stage, sSide = null, strict = false) => {
-        const { X, Y, PID } = C;
+        // R/leaf/lab/rel ride on C: per-build copies with the phantoms (the shared
+        // ones below stay fixed for the whole search).
+        const { X, Y, PID, R, leaf, lab, rel } = C;
         const br = {};
         const add = (k, v) => { if (v) br[k] = (br[k] || 0) + v; };
         add('pref', 20 * (1 - Math.cos(theta - outward)) + (base - U) * 0.6 + shift.d * 0.8);
@@ -1758,7 +1808,17 @@ class SnmpNetworkManagerCard extends HTMLElement {
       // 0.1.13 position does.
       const hit = cached && { ...cached, shift: { d: cached.shift.d, a: cached.shift.a - outward } };
       let best = null;
-      const chainPen = (c) => score(build(c.theta, c.U, null, c.fork, c.shift, 0), c.theta, c.U, c.shift, 1).pen;
+      // Reuse compares the drawn map only: phantom dots (D16 growth slots past
+      // ids.length) are scored while searching so the search leaves room for them,
+      // but they are never drawn, so a phantom touching an obstacle must not by
+      // itself fail the reuse check and re-place the path. Real room leaves stay
+      // scored: a joining client that genuinely lands on something still searches
+      // again, and the L4 limit flags it if it did not.
+      const chainPen = (c) => {
+        const C = build(c.theta, c.U, null, c.fork, c.shift, 0);
+        for (let k = ids.length; k < C.X.length; k++) C.X[k] = undefined;
+        return score(C, c.theta, c.U, c.shift, 1).pen;
+      };
       if (hit && chainPen(hit) <= hit.chainPen + 1000) {
         best = { ...hit, C: build(hit.theta, hit.U, hit.sSide, hit.fork, hit.shift, hit.rot), br: {}, cached: true };
       }
