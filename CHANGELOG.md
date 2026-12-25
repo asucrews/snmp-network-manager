@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### 🐛 Fixed
+- 🗺️ **Whole-word gateway matching (`topology.py`)**: switch names, registry entries and sysDescr text that merely contain "gateway", "router" or "firewall" as part of a longer word (such as "Routers" or "RouterOS") no longer count as gateways by name; real routers are still detected through SNMP forwarding (`ip_forwarding`) and public-IP evidence, and Firewalla boxes through their brand token.
+
 ## [0.1.15] - 2026-12-24
 
 ### 🐛 Fixed
