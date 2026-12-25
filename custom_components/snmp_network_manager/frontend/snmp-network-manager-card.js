@@ -479,18 +479,22 @@ class SnmpNetworkManagerCard extends HTMLElement {
     const layoutToRun = isCustom ? baseLayout : this._layoutMode;
     
     if (layoutToRun !== 'force' || !isResize) {
+      this._snapshotPrevSeg();
       this._nodes = {};
     }
-    
+
     if (layoutToRun === 'concentric') {
       this._calculateConcentricLayout(newNodes, width, height);
+      this._placeChainOverHeld(newNodes, newEdges, width, height);
     } else if (layoutToRun === 'force') {
       if (!isResize) {
         this._calculateClusteredLayout(newNodes, newEdges, width, height);
+        this._pinChain();
       }
       this._startForceSimulation(width, height);
     } else if (layoutToRun === 'grid') {
       this._calculateGridLayout(newNodes, newEdges, width, height);
+      this._placeChainOverHeld(newNodes, newEdges, width, height);
     } else {
       this._calculateClusteredLayout(newNodes, newEdges, width, height);
     }
@@ -513,6 +517,147 @@ class SnmpNetworkManagerCard extends HTMLElement {
         }
       }
     }
+  }
+
+  // Remember the previous poll's placed converter path before this._nodes is reset,
+  // so a fresh search (area rename, growth) can try its exact placement as one
+  // more candidate. Only the chain nodes and S: the rest is re-laid every poll anyway.
+  _snapshotPrevSeg() {
+    const ctx = this._segCtx;
+    this._prevSeg = null;
+    this._prevParams = null;
+    if (!ctx || !ctx.roots || !ctx.roots.length || !this._nodes || !Object.keys(this._nodes).length) return;
+    const prev = {};
+    const seen = new Set();
+    const walk = (id) => { if (seen.has(id)) return; seen.add(id); (ctx.adj[id] || []).forEach(walk); };
+    ctx.roots.forEach(walk);
+    ctx.roots.forEach(a0 => {
+      const s = ctx.rawNodes && ctx.rawNodes[a0] && ctx.rawNodes[a0].parentId;
+      if (s) seen.add(s);
+    });
+    seen.forEach(id => {
+      const n = this._nodes[id];
+      if (n && Number.isFinite(n.x) && Number.isFinite(n.y)) prev[id] = [n.x, n.y];
+    });
+    if (Object.keys(prev).length) this._prevSeg = prev;
+    if (ctx.params) this._prevParams = ctx.params;
+  }
+
+  // D17: concentric and grid draw the converter path as one chain too. Their own
+  // layout holds every non-segment node fixed; the shared placer draws the chain
+  // from the held S around the held obstacles. On failure the plain mode layout
+  // stays (as D9 [1] for clustered).
+  _placeChainOverHeld(newNodes, newEdges, width, height) {
+    const { adj, segRoots } = this._treePass(newNodes, newEdges);
+    if (segRoots.size === 0) { this._segCtx = null; return; }
+    const inSeg = new Set();
+    const walk = (id) => { if (inSeg.has(id)) return; inSeg.add(id); (adj[id] || []).forEach(walk); };
+    [...segRoots].forEach(walk);
+    // The AP's client fan would blanket the held map with lines through any chain
+    // corridor (Q1=A fallout). Seat a device with a large all-leaf clientele (the
+    // access point) up and right of its held parent with its clients in two rows,
+    // the clustered rule (T10). Only with a path on the map; without one (and the
+    // option-off F' comparison) the mode layouts stay exactly as before.
+    const isLeafEp = (id) => (adj[id] || []).length === 0 && newNodes[id] &&
+      newNodes[id].kind === 'endpoint' && !isMediaConverter(newNodes[id]);
+    const byName = (a, b) => {
+      const nameA = newNodes[a]?.attrs?.name || a.split(':').pop();
+      const nameB = newNodes[b]?.attrs?.name || b.split(':').pop();
+      return nameA.localeCompare(nameB);
+    };
+    const lim2 = width < 420 ? 5 : 8;
+    Object.keys(newNodes).forEach(id => {
+      const n = newNodes[id];
+      if (!n || n.kind !== 'device' || inSeg.has(id)) return;
+      const kids = (adj[id] || []).filter(isLeafEp);
+      if (!(kids.length > 30 && (adj[id] || []).every(isLeafEp))) return;
+      const pId = n.parentId;
+      const p = pId && this._nodes[pId];
+      if (!p || !Number.isFinite(p.x)) return;
+      const HR = 145;
+      const seated = { ...n, id, x: p.x + HR * Math.SQRT1_2, y: p.y - HR * Math.SQRT1_2 };
+      seated.x = Math.max(50, Math.min(width - 50, seated.x));
+      seated.y = Math.max(50, Math.min(height - 50, seated.y));
+      this._nodes[id] = seated;
+      this._placeClusterNodes(seated, kids.slice().sort(byName), true, newNodes, width, height);
+      // The ring must clear S itself (a shifted ring can land on it): push the
+      // seated unit (AP plus ring) out along the smallest on-map translation,
+      // else the smallest one. Trigger-based: maps with room never take this branch.
+      const e = 14 + 6 + lim2;
+      let rx0 = Infinity, rx1 = -Infinity, ry0 = Infinity, ry1 = -Infinity;
+      kids.forEach(k => {
+        const n = this._nodes[k];
+        if (!n || !Number.isFinite(n.x)) return;
+        if (n.x - 6 < rx0) rx0 = n.x - 6;
+        if (n.x + 6 > rx1) rx1 = n.x + 6;
+        if (n.y - 6 < ry0) ry0 = n.y - 6;
+        if (n.y + 6 > ry1) ry1 = n.y + 6;
+      });
+      if (rx0 !== Infinity && p.x > rx0 - e && p.x < rx1 + e && p.y > ry0 - e && p.y < ry1 + e) {
+        const opts = [
+          { dx: (rx0 - e) - p.x, dy: 0 }, { dx: (rx1 + e) - p.x, dy: 0 },
+          { dx: 0, dy: (ry0 - e) - p.y }, { dx: 0, dy: (ry1 + e) - p.y },
+        ];
+        const inMap = (dx, dy) => rx0 + dx >= 30 && rx1 + dx <= width - 30 && ry0 + dy >= 30 && ry1 + dy <= height - 30;
+        opts.sort((a, b) => (Math.hypot(a.dx, a.dy) + (inMap(a.dx, a.dy) ? 0 : 1e9)) -
+          (Math.hypot(b.dx, b.dy) + (inMap(b.dx, b.dy) ? 0 : 1e9)));
+        const push = opts[0];
+        if (push.dx || push.dy) {
+          seated.x += push.dx; seated.y += push.dy;
+          this._nodes[id] = seated;
+          kids.forEach(k => {
+            const n = this._nodes[k];
+            if (n && Number.isFinite(n.x)) { n.x += push.dx; n.y += push.dy; }
+          });
+        }
+      }
+    });
+    // S is the path's anchor and stays held; a held neighbour sitting on it (the
+    // grid's adjacent gateway column) would fail the path clearance by itself.
+    // Push such a neighbour out to the clearance the harness allows, along the
+    // S axis. Trigger-based: maps with room never take this branch.
+    [...segRoots].forEach(a0 => {
+      const sId = newNodes[a0]?.parentId;
+      const S = this._nodes[sId];
+      if (!S) return;
+      Object.keys(this._nodes).forEach(id => {
+        if (inSeg.has(id) || id === sId) return;
+        const o = this._nodes[id];
+        if (!o || o.kind !== 'device' || !Number.isFinite(o.x)) return;
+        const dist = Math.hypot(o.x - S.x, o.y - S.y) || 1;
+        const need = 14 + 14 + lim2 + 2 - dist;
+        if (need <= 0) return;
+        const a = Math.atan2(o.y - S.y, o.x - S.x);
+        o.x = S.x + (dist + need) * Math.cos(a);
+        o.y = S.y + (dist + need) * Math.sin(a);
+      });
+    });
+    const fixed = new Set(Object.keys(this._nodes).filter(id => !inSeg.has(id)));
+    this._segCtx = { roots: [...segRoots], adj, rawNodes: newNodes, width, height, params: {} };
+    if (!this._placeSegmentsOrFallback([...segRoots], adj, width, height, newNodes, fixed, false)) {
+      this._segCtx = null;
+    }
+  }
+
+  // D17: in force the clustered run already placed the chain; pin the placed group
+  // (S, the chain, S's leaves) so the simulation settles the rest around it. The
+  // placer chose their label sides, and the sim keeps them (it clears the others).
+  _pinChain() {
+    const ctx = this._segCtx;
+    if (!ctx) return;
+    const isLeaf = (id) => (ctx.adj[id] || []).length === 0 && ctx.rawNodes[id] &&
+      ctx.rawNodes[id].kind === 'endpoint' && !isMediaConverter(ctx.rawNodes[id]);
+    const pinned = new Set();
+    const walk = (id) => { if (pinned.has(id)) return; pinned.add(id); (ctx.adj[id] || []).forEach(walk); };
+    ctx.roots.forEach(walk);
+    ctx.roots.forEach(a0 => {
+      const s = ctx.rawNodes[a0] && ctx.rawNodes[a0].parentId;
+      if (s && this._nodes[s]) {
+        pinned.add(s);
+        (ctx.adj[s] || []).filter(c => ctx.roots.indexOf(c) < 0 && isLeaf(c)).forEach(c => pinned.add(c));
+      }
+    });
+    pinned.forEach(id => { if (this._nodes[id]) this._nodes[id].fixed = true; });
   }
 
   _calculateGridLayout(newNodes, newEdges, width, height) {
@@ -761,13 +906,11 @@ class SnmpNetworkManagerCard extends HTMLElement {
     });
   }
 
-  _calculateClusteredLayout(newNodes, newEdges, width, height, skipSegments = false, freezeInfra = true) {
-    const center_x = width / 2;
-    const center_y = height / 2;
-    const aspectRatio = width / height;
-    
-    this._nodes = {};
-    
+  // The tree pass shared by the clustered layout and the converter-path overlay in
+  // concentric/grid (D17): BFS from the gateways over the edges, then the converter
+  // segment roots (a converter whose tree parent is not a converter). Sets parentId
+  // on newNodes. The same pass in every mode chains the same converters.
+  _treePass(newNodes, newEdges, skipSegments = false) {
     const adj = {}; // parent -> list of children
     const visited = new Set();
     const roots = [];
@@ -854,6 +997,56 @@ class SnmpNetworkManagerCard extends HTMLElement {
         segRoots.add(id);
       }
     });
+    return { roots, adj, segRoots, visited };
+  }
+
+  // A parent whose children are all leaf endpoints (e.g. AP clients or switch access port
+  // clients) gets them in a clean circle directly around it: one ring as in 0.1.13, or (twoRows)
+  // two staggered rows 14 px apart with the dots of a row 14 px apart. Shared by the
+  // clustered tree pass and the concentric/grid path overlay (D17); rawNodes carries
+  // the node copies to spread (parentId rides along where the caller set it).
+  _placeClusterNodes(node, children, twoRows, rawNodes, width, height) {
+    const numChildren = children.length;
+    const clusterRadius = twoRows ? Math.max(65, (14 * numChildren) / (4 * Math.PI))
+      : Math.min(65 + numChildren * 2.5, 120);
+    // An odd count in two rows would put the last and first dots side by side in
+    // one row, so lay out one extra slot and leave it empty; even counts and the
+    // one-row circle keep their exact positions.
+    const slots = (twoRows && numChildren % 2 === 1) ? numChildren + 1 : numChildren;
+    const pts = children.map((childId, idx) => {
+      const angle = (2 * Math.PI * idx) / slots;
+      const rr = clusterRadius + (twoRows && idx % 2 ? 14 : 0);
+      return [node.x + rr * Math.cos(angle), node.y + rr * Math.sin(angle)];
+    });
+    // D14: where the circle would put dots outside the map, the whole cluster
+    // shifts inward by the overflow (all its dots by the same offset, the parent
+    // unchanged); in two-row mode the rows keep their spacing. Per-dot clamping
+    // used to stack the overflowed dots on each other.
+    let dx = 0, dy = 0;
+    if (pts.length) {
+      const xs = pts.map(p => p[0]), ys = pts.map(p => p[1]);
+      const minX = Math.min(...xs), maxX = Math.max(...xs);
+      const minY = Math.min(...ys), maxY = Math.max(...ys);
+      const lo = 30, hiX = width - 30, hiY = height - 30;
+      if (minX < lo || maxX > hiX) dx = (minX < lo && maxX > hiX) ? (lo + hiX) / 2 - (minX + maxX) / 2 : (minX < lo ? lo - minX : hiX - maxX);
+      if (minY < lo || maxY > hiY) dy = (minY < lo && maxY > hiY) ? (lo + hiY) / 2 - (minY + maxY) / 2 : (minY < lo ? lo - minY : hiY - maxY);
+    }
+    children.forEach((childId, idx) => {
+      const childNode = { ...rawNodes[childId], id: childId };
+      childNode.x = pts[idx][0] + dx;
+      childNode.y = pts[idx][1] + dy;
+      this._nodes[childId] = childNode;
+    });
+  }
+
+  _calculateClusteredLayout(newNodes, newEdges, width, height, skipSegments = false, freezeInfra = true) {
+    const center_x = width / 2;
+    const center_y = height / 2;
+    const aspectRatio = width / height;
+
+    this._nodes = {};
+
+    const { roots, adj, segRoots, visited } = this._treePass(newNodes, newEdges, skipSegments);
     const ownChildren = (id) => (adj[id] || []).filter(c => !segRoots.has(c));
     const hasSegChild = (id) => (adj[id] || []).some(c => segRoots.has(c));
 
@@ -891,39 +1084,8 @@ class SnmpNetworkManagerCard extends HTMLElement {
       const child = newNodes[cId];
       return child?.kind === 'endpoint' && !isMediaConverter(child) && (adj[cId] || []).length === 0;
     };
-    const placeCluster = (node, children, twoRows = false) => {
-      const numChildren = children.length;
-      const clusterRadius = twoRows ? Math.max(65, (14 * numChildren) / (4 * Math.PI))
-        : Math.min(65 + numChildren * 2.5, 120);
-      // An odd count in two rows would put the last and first dots side by side in
-      // one row, so lay out one extra slot and leave it empty; even counts and the
-      // one-row circle keep their exact positions.
-      const slots = (twoRows && numChildren % 2 === 1) ? numChildren + 1 : numChildren;
-      const pts = children.map((childId, idx) => {
-        const angle = (2 * Math.PI * idx) / slots;
-        const rr = clusterRadius + (twoRows && idx % 2 ? 14 : 0);
-        return [node.x + rr * Math.cos(angle), node.y + rr * Math.sin(angle)];
-      });
-      // D14: where the circle would put dots outside the map, the whole cluster
-      // shifts inward by the overflow (all its dots by the same offset, the parent
-      // unchanged); in two-row mode the rows keep their spacing. Per-dot clamping
-      // used to stack the overflowed dots on each other.
-      let dx = 0, dy = 0;
-      if (pts.length) {
-        const xs = pts.map(p => p[0]), ys = pts.map(p => p[1]);
-        const minX = Math.min(...xs), maxX = Math.max(...xs);
-        const minY = Math.min(...ys), maxY = Math.max(...ys);
-        const lo = 30, hiX = width - 30, hiY = height - 30;
-        if (minX < lo || maxX > hiX) dx = (minX < lo && maxX > hiX) ? (lo + hiX) / 2 - (minX + maxX) / 2 : (minX < lo ? lo - minX : hiX - maxX);
-        if (minY < lo || maxY > hiY) dy = (minY < lo && maxY > hiY) ? (lo + hiY) / 2 - (minY + maxY) / 2 : (minY < lo ? lo - minY : hiY - maxY);
-      }
-      children.forEach((childId, idx) => {
-        const childNode = { ...newNodes[childId], id: childId };
-        childNode.x = pts[idx][0] + dx;
-        childNode.y = pts[idx][1] + dy;
-        this._nodes[childId] = childNode;
-      });
-    };
+    const placeCluster = (node, children, twoRows = false) =>
+      this._placeClusterNodes(node, children, twoRows, newNodes, width, height);
 
     // Step 6: Recursive positioning function
     const positionSubtree = (nodeId, depth, parentX, parentY, startAngle, endAngle) => {
@@ -1148,10 +1310,28 @@ class SnmpNetworkManagerCard extends HTMLElement {
       } else {
         this._infraPos.set(ikey, new Map([...infra].map(id => [id, [this._nodes[id].x, this._nodes[id].y]])));
       }
+      // Continuity (H6/D16): the same node set at the same size re-lays to the same
+      // tree. Restore every non-chain node to its previous map position, so a rename
+      // or a repeated poll searches from identical geometry (only the chain re-places
+      // around the new labels). A changed node set (churn, growth, first path) keeps
+      // the tree positions, as before; the chain itself is always placed fresh.
+      const inSeg = new Set();
+      {
+        const walk = (id) => { if (inSeg.has(id)) return; inSeg.add(id); (adj[id] || []).forEach(walk); };
+        segRoots.forEach(walk);
+      }
+      const tkey = Object.keys(newNodes).sort().join(',') + '|' + Math.round(width) + 'x' + Math.round(height);
+      const tsnap = this._treeSnap;
+      if (tsnap && tsnap.key === tkey) {
+        tsnap.pos.forEach((p, id) => {
+          if (!inSeg.has(id) && this._nodes[id]) { this._nodes[id].x = p[0]; this._nodes[id].y = p[1]; }
+        });
+      }
+      this._treeSnap = { key: tkey, pos: new Map(Object.keys(this._nodes).map(id => [id, [this._nodes[id].x, this._nodes[id].y]])) };
     }
     // Kept for a custom layout: segment nodes without a saved position are placed again
     // around the saved ones (see _calculateLayout).
-    this._segCtx = segRoots.size > 0 ? { roots: [...segRoots], adj, rawNodes: newNodes, width, height } : null;
+    this._segCtx = segRoots.size > 0 ? { roots: [...segRoots], adj, rawNodes: newNodes, width, height, params: {} } : null;
     if (segRoots.size > 0 && !this._placeSegmentsOrFallback([...segRoots], adj, width, height, newNodes)) {
       // The placer failed: plain clustered layout, converters as ordinary tree nodes.
       this._segCtx = null;
@@ -1295,13 +1475,13 @@ class SnmpNetworkManagerCard extends HTMLElement {
   // report failure so the caller falls back to the plain clustered layout. A
   // remembered key skips the placer, so a data-specific error neither loops nor
   // logs every poll.
-  _placeSegmentsOrFallback(segRoots, adj, width, height, rawNodes, fixed = null) {
+  _placeSegmentsOrFallback(segRoots, adj, width, height, rawNodes, fixed = null, refine = true) {
     const key = [...segRoots].sort().join(',') + '|' + Math.round(width) + 'x' +
       Math.round(height) + (fixed ? '|F' + fixed.size : '');
     if (!this._segFailed) this._segFailed = new Set();
     if (this._segFailed.has(key)) return false;
     try {
-      this._placeConverterSegments(segRoots, adj, width, height, rawNodes, fixed);
+      this._placeConverterSegments(segRoots, adj, width, height, rawNodes, fixed, refine);
       return true;
     } catch (err) {
       // One warning per card (naming the failed key); every failed key is
@@ -1327,7 +1507,7 @@ class SnmpNetworkManagerCard extends HTMLElement {
   // A label never sits on its own node's lines: if the best placement puts one there, its
   // labels are chosen again from more sides; if that still fails, the search runs again with
   // labels on their own lines ruled out (strict).
-  _placeConverterSegments(segRoots, adj, width, height, rawNodes, fixed = null) {
+  _placeConverterSegments(segRoots, adj, width, height, rawNodes, fixed = null, refine = true) {
     const t0 = (typeof performance !== 'undefined') ? performance.now() : 0;
     const nodes = this._nodes;
     const raw = (id) => rawNodes[id] || nodes[id];
@@ -1388,8 +1568,10 @@ class SnmpNetworkManagerCard extends HTMLElement {
       });
     };
     // Does a line from node (ax, ay) to (bx, by) enter any text line of label rb at (ax, ay)?
+    // The part boxes grow by 2px: the renderer's measured text runs ~1-2px wider than the
+    // card's boxes, and this test (not the corridor search) is where that disagreement bites.
     const ownHit = (ax, ay, bx, by, rb, skip) => rb.parts.some(p =>
-      segInBox(ax, ay, bx, by, { x0: ax + p.x0, x1: ax + p.x1, y0: ay + p.y0, y1: ay + p.y1 }, skip));
+      segInBox(ax, ay, bx, by, { x0: ax + p.x0 - 2, x1: ax + p.x1 + 2, y0: ay + p.y0 - 1, y1: ay + p.y1 + 1 }, skip));
     const ov = (ax0, ax1, ay0, ay1, bx0, bx1, by0, by1) =>
       Math.max(0, Math.min(ax1, bx1) - Math.max(ax0, bx0)) * Math.max(0, Math.min(ay1, by1) - Math.max(ay0, by0));
     const segD = (qx, qy, ax, ay, bx, by) => {
@@ -1454,6 +1636,26 @@ class SnmpNetworkManagerCard extends HTMLElement {
       const leaf = ids.map(id => id !== sId && isLeaf(id));
       const lab = ids.map(id => hasLabel(raw(id)));
       const rel = ids.map(id => (hasLabel(raw(id)) ? relBoxes(id, { ...raw(id), id, wrapLabel: nodes[id]?.wrapLabel, wrapTop: nodes[id]?.wrapTop }, id === sId) : null));
+      const pathIds = ids.filter((id, k) => k === 0 || !leaf[k]);
+      // The key carries the path nodes' drawn label lines (converters' area
+      // names, room switches' names), so an area rename re-places the path.
+      // Clients, counts and states stay out of it.
+      const labelKey = pathIds.map((id) => {
+        const n = raw(id);
+        if (isMediaConverter(n)) {
+          const dev = this._hass?.devices?.[n.attrs?.device_id];
+          const area = dev?.area_id ? this._hass?.areas?.[dev.area_id]?.name : null;
+          return area || nameOf(id);
+        }
+        return nameOf(id);
+      }).join('\n');
+      // Rename (H6): the path labels changed since this path was last placed (the
+      // stored label key differs), so the stored label sides — chosen for the old
+      // text — must not steer the new search through its obstacles. Drop them: the
+      // search then runs exactly as a cold poll (same tree, same labels, default
+      // sides) and lands where a cold poll lands. Positions still restore.
+      const prevKey = this._prevParams && this._prevParams[a0] && this._prevParams[a0].labelKey;
+      if (prevKey && prevKey !== labelKey) ids.forEach(id => { if (nodes[id]) delete nodes[id].labelSide; });
 
       const obs = Object.values(nodes).filter(n => !group.has(n.id) && Number.isFinite(n.x));
       let cx = 0, cy = 0;
@@ -1513,7 +1715,13 @@ class SnmpNetworkManagerCard extends HTMLElement {
         // The chain is placed before the S-leaf gap search so the search sees the
         // corridor (place/roomArc are hoisted function declarations; Rc/rooms ride
         // along so the call below sees initialized bindings).
-        const Rc = Math.max(30, U * 0.55);
+        // Wide maps have room: floor the client arcs so a switch and S keep the
+        // clearance the wide gate restores (22.8 px plus the two radii) instead of
+        // the U-coupled radius the search prefers. Below 600 px the floor never
+        // binds (phone and section already meet their targets; tiny maps cannot
+        // afford it).
+        const arcFloor = width >= 600 ? 43 : 0;
+        const Rc = Math.max(30, U * 0.55, arcFloor);
         const rooms = [];
         place(a0, sx + U * Math.cos(theta), sy + U * Math.sin(theta), theta, 0, 0);
         // D16 churn guard: two phantom dots per room arc, in the slots a joining client
@@ -1540,7 +1748,7 @@ class SnmpNetworkManagerCard extends HTMLElement {
         if (sSide !== null && movLeaves.length) {
           // S's leaves go in the largest free gap around S: clear of the chain, S's uplink,
           // S's label (on side sSide) and nearby nodes.
-          const Rs = Math.max(34, U * 0.6);
+          const Rs = Math.max(34, U * 0.6, arcFloor);
           const blocked = new Uint8Array(NB);
           const block = (a, half) => {
             for (let b = 0; b < NB; b++) {
@@ -1651,13 +1859,26 @@ class SnmpNetworkManagerCard extends HTMLElement {
           for (let q = 0; q < NX.length; q++) {
             const dx = x - NX[q], dy = y - NY[q];
             const c = Math.sqrt(dx * dx + dy * dy) - r - NR[q];
-            if (c < 14) add('clear', (14 - c) * (14 - c) * 3 + (c < 4 && !leaf[k] ? 400 : 0) + (c < 6 ? 1500 : 0));
+            // The hard cliff covers the L2 limit at every width (5 px phone, 8 px
+          // section/wide, each with a pixel of slack); below it no placement is
+          // viable, so the price must exceed any alternative the search could
+          // prefer (D2's saved dots leave the chain nowhere else to go). The cliff
+          // is counted separately: refinement may trade quadratic clearance but
+          // never a cliff violation or an off-map label.
+          if (c < 14) add('clear', (14 - c) * (14 - c) * 3 + (c < 4 && !leaf[k] ? 400 : 0));
+          if (c < (width < 600 ? 6 : 9)) add('clearHard', 5000);
           }
           for (let j = i + 1; j < live.length; j++) {
             const o = live[j], d = Math.hypot(x - X[o], y - Y[o]);
             const nl = (leaf[k] ? 1 : 0) + (leaf[o] ? 1 : 0);
-            const want = nl === 2 ? 16 : (nl === 1 ? 30 : 44);
-            if (d < want) add('spacing', (want - d) * (want - d) * 3 + (d - R[k] - R[o] < 6 ? 1500 : 0));
+            // Wide maps have room: a leaf beside a non-leaf (a room switch or an
+            // adapter beside its clients) keeps the restored wide clearance (22.8 px
+            // plus the two radii, want 39) instead of the tight-map 30. Below 600 px
+            // the tighter want stands (phone and section already meet theirs).
+            // The mini-cliff gives a close miss teeth the flat quadratic lacks.
+            const want = nl === 2 ? 16 : (nl === 1 ? (width >= 600 ? 39 : 30) : 44);
+            if (d < want) add('spacing', (want - d) * (want - d) * 3 + (d - R[k] - R[o] < 6 ? 1500 : 0) +
+              (nl === 1 && width >= 600 && d < want ? 500 : 0));
           }
           labBoxes.forEach(b => { if (ov(b.x0, b.x1, b.y0, b.y1, x - r - 2, x + r + 2, y - r - 2, y + r + 2) > 0) add('obsLabelOnNode', 400); });
           const pk = PID[k];
@@ -1718,17 +1939,28 @@ class SnmpNetworkManagerCard extends HTMLElement {
             // shows them; out: the label leaves the map. Only for choosing between placements,
             // the cost s is unchanged.
             let own = false, hits = 0;
-            const onIcon = (x, y, r) => rb.parts.some(p => Math.hypot(Math.max(X[k] + p.x0 - x, 0, x - X[k] - p.x1),
-              Math.max(Y[k] + p.y0 - y, 0, y - Y[k] - p.y1)) < r);
-            labBoxes.forEach(o => { const a = ov(b.x0 - 2, b.x1 + 2, b.y0 - 1, b.y1 + 1, o.x0, o.x1, o.y0, o.y1); if (a > 0) { s += 400 + a * 3; hits++; } });
+            // Parts grow as in ownHit: the renderer draws text ~1-2px wider than the card measures.
+            const onIcon = (x, y, r) => rb.parts.some(p => Math.hypot(Math.max(X[k] + p.x0 - 2 - x, 0, x - X[k] - p.x1 - 2),
+              Math.max(Y[k] + p.y0 - 1 - y, 0, y - Y[k] - p.y1 - 1)) < r);
+            // Strict only: the renderer draws text ~2px wider than the card measures, so a
+            // grown-parts icon touch or a label touch inside the 2px band counts as a hit.
+            // Non-strict scoring is untouched: maps that place clean never take this branch.
+            labBoxes.forEach(o => {
+              const g = strict ? 2 : 0;
+              const a = ov(b.x0 - 2, b.x1 + 2, b.y0 - 1, b.y1 + 1,
+                o.x0 - g, o.x1 + g, o.y0 - (g ? 1 : 0), o.y1 + (g ? 1 : 0));
+              if (a > 0) { s += 400 + a * 3; hits++; }
+            });
             for (let q = 0; q < NX.length; q++) {
               const a = ov(b.x0, b.x1, b.y0, b.y1, NX[q] - NR[q] - 1, NX[q] + NR[q] + 1, NY[q] - NR[q] - 1, NY[q] + NR[q] + 1);
               if (a > 0) { s += 400 + a * 3; if (onIcon(NX[q], NY[q], NR[q])) hits++; }
+              else if (strict && onIcon(NX[q], NY[q], NR[q])) { s += 400; hits++; }
             }
             live.forEach(o => {
               if (o === k) return;
               const a = ov(b.x0, b.x1, b.y0, b.y1, X[o] - R[o] - 1, X[o] + R[o] + 1, Y[o] - R[o] - 1, Y[o] + R[o] + 1);
               if (a > 0) { s += 400 + a * 3; if (onIcon(X[o], Y[o], R[o])) hits++; }
+              else if (strict && onIcon(X[o], Y[o], R[o])) { s += 400; hits++; }
             });
             lines.forEach(([u, v, ext]) => {
               const ux = X[u], uy = Y[u], vx = ext ? ext.x : X[v], vy = ext ? ext.y : Y[v];
@@ -1786,19 +2018,6 @@ class SnmpNetworkManagerCard extends HTMLElement {
       // chain alone (stage 1: spacing, clearance, lines, crossings, map edges; no labels) scores
       // within 1000 of its score when chosen. A node landing on the path costs 1500+, so that
       // searches again; jitter, client churn, counts, asleep/away and outages never do.
-      const pathIds = ids.filter((id, k) => k === 0 || !leaf[k]);
-      // The key carries the path nodes' drawn label lines (converters' area
-      // names, room switches' names), so an area rename re-places the path.
-      // Clients, counts and states stay out of it.
-      const labelKey = pathIds.map((id) => {
-        const n = raw(id);
-        if (isMediaConverter(n)) {
-          const dev = this._hass?.devices?.[n.attrs?.device_id];
-          const area = dev?.area_id ? this._hass?.areas?.[dev.area_id]?.name : null;
-          return area || nameOf(id);
-        }
-        return nameOf(id);
-      }).join('\n');
       const cacheKey = [a0, Math.round(width), Math.round(height), epLabels ? 1 : 0, pathIds.join(','),
         labelKey, fixed ? `F${fixed.size}:${Math.round(S.x)},${Math.round(S.y)}` : ''].join('|');
       if (!this._segCache) this._segCache = new Map();
@@ -1821,6 +2040,11 @@ class SnmpNetworkManagerCard extends HTMLElement {
       };
       if (hit && chainPen(hit) <= hit.chainPen + 1000) {
         best = { ...hit, C: build(hit.theta, hit.U, hit.sSide, hit.fork, hit.shift, hit.rot), br: {}, cached: true };
+        // A fresh search may have polished node positions past the grid (see
+        // below); the cache key already pins every input, so restore those exact
+        // positions instead of the unpolished rebuild. Without this the layout
+        // after a cache hit would differ from the measured fresh one.
+        if (hit.pos) hit.pos.forEach(([x, y], k) => { best.C.X[k] = x; best.C.Y[k] = y; });
       }
       if (!best) {
       const shifts = [{ d: 0, a: 0 }];
@@ -1865,6 +2089,20 @@ class SnmpNetworkManagerCard extends HTMLElement {
         return top;
       };
       best = search(false);
+      // Continuity candidate (H6/D16): the previous poll's exact placement, re-scored
+      // with the current labels and obstacles. It wins only if the scorer prefers it
+      // over the fresh search; a stale corridor (S moved, labels grown onto it) loses.
+      // A rename stores a new label key, and params tuned for the old text are never
+      // reused for the new text (the fresh search then matches a cold poll exactly).
+      try {
+        const PP = this._prevParams && this._prevParams[a0];
+        if (PP && PP.labelKey === labelKey && S && [PP.theta, PP.U, PP.fork, PP.sSide, PP.rot].every(Number.isFinite)) {
+          const pshift = { d: PP.shift.d, a: PP.shift.a - outward };
+          const PC = build(PP.theta, PP.U, PP.sSide, PP.fork, pshift, PP.rot);
+          const pr = score(PC, PP.theta, PP.U, pshift, 3, PP.sSide, false);
+          if (pr.pen < best.pen) best = { ...PP, shift: pshift, ...pr, C: PC };
+        }
+      } catch (e) { /* stale params: keep the fresh search */ }
       if (best.br['label:own']) {
         // A label sits on its own line: first try only new label sides for the same placement,
         // then a strict search. Placements already clear are kept exactly as they were.
@@ -1892,11 +2130,62 @@ class SnmpNetworkManagerCard extends HTMLElement {
           }
         }
       }
+      // Local polish (D2/quantization): the grid moves the chain in hops, so a 1-2px
+      // gap to a saved dot or an edge can sit between grid points. Nudge movable
+      // non-leaf segment nodes directly (at most 2px each, leaves stay on their
+      // arcs), keeping moves that lower the full score. Only runs when the search
+      // itself reports clearance-cliff or off-map dirt, so clean maps never take
+      // this branch, and every move is re-scored, so Z and the relayout check see
+      // a deterministic optimum, not drift.
+      const brd = best.br || {};
+      // Held modes keep the search result as placed (their labels are repaired
+      // below instead); refinement is for clustered and saved layouts.
+      if (refine && best.C && ((brd.clearHard || 0) > 0 || (brd['label:out'] || 0) > 0)) {
+        let cur = best;
+        const disp = new Map();
+        const gatePen = r => (r.br.clearHard || 0) + (r.br['label:out'] || 0);
+        for (let pass = 0; pass < 2; pass++) {
+          let moved = false;
+          for (let k = 0; k < ids.length; k++) {
+            // Saved and held nodes never move; leaves stay on their arcs.
+            if (cur.C.X[k] === undefined || leaf[k] || isFixed(ids[k])) continue;
+            const used = disp.get(k) || 0;
+            if (used >= 2) continue;
+            for (const step of (used > 0 ? [1] : [2, 1])) {
+              let stepped = false;
+              for (const [dx, dy] of [[step, 0], [-step, 0], [0, step], [0, -step]]) {
+                const C2 = { ...cur.C, X: cur.C.X.slice(), Y: cur.C.Y.slice() };
+                C2.X[k] += dx; C2.Y[k] += dy;
+                const r2 = score(C2, cur.theta, cur.U, cur.shift, 3, cur.sSide, false);
+                // Total must improve without buying it with clearance or
+                // off-map dirt (never trade one limit for another).
+                if (r2.pen < cur.pen - 1e-9 && gatePen(r2) <= gatePen(cur) + 1e-9) {
+                  cur = { ...cur, ...r2, C: C2 };
+                  disp.set(k, used + step);
+                  moved = stepped = true;
+                  break;
+                }
+              }
+              if (stepped) break;
+            }
+          }
+          if (!moved) break;
+        }
+        best = cur;
+      }
       if (this._segCache.size >= 16) this._segCache.delete(this._segCache.keys().next().value);
       this._segCache.delete(cacheKey);
       this._segCache.set(cacheKey, { theta: best.theta, U: best.U, fork: best.fork,
         shift: { d: best.shift.d, a: best.shift.a + outward },
-        sSide: best.sSide, rot: best.rot, pen: best.pen, sides: best.sides, chainPen: chainPen(best) });
+        sSide: best.sSide, rot: best.rot, pen: best.pen, sides: best.sides, chainPen: chainPen(best),
+        pos: ids.map((id, k) => [best.C.X[k], best.C.Y[k]]) });
+      }
+      if (this._segCtx && this._segCtx.params && best && Number.isFinite(best.theta)) {
+        this._segCtx.params[a0] = {
+          theta: best.theta, U: best.U, fork: best.fork,
+          shift: { d: best.shift.d, a: best.shift.a + outward },
+          sSide: best.sSide, rot: best.rot, sides: best.sides, labelKey,
+        };
       }
       ids.forEach((id, k) => {
         if (best.C.X[k] === undefined || (k > 0 && isFixed(id))) return;
@@ -1905,6 +2194,64 @@ class SnmpNetworkManagerCard extends HTMLElement {
         if (best.sides[id]) n.labelSide = best.sides[id];
         nodes[id] = n;
       });
+      // Held-mode leftover (D17): a converter label can stay on its own line when
+      // every globally-clean side costs more collisions than the strict acceptance
+      // allows (the held map is packed). Positions and lines are placed, so repair
+      // labels only: for a media-converter node whose side is own-dirty, take the
+      // own-clean side (side order) with the fewest other-label touches, no icon
+      // touch and inside the map. A label the search left outside the map (D2's
+      // pushed switch) gets the same treatment: first in-bounds side with no new
+      // touch. Nothing else moves, so no new own-line touch and no new icon touch
+      // can appear; a node with no qualifying side keeps its side.
+      if (fixed && fixed.size) {
+        const X = best.C.X, Y = best.C.Y, RR = best.C.R || R;
+        const sIdx = id => SIDES.indexOf(best.sides[id]);
+        const absBox = (k, si) => { const rb = rel[k][si]; return { x0: X[k] + rb.x0, x1: X[k] + rb.x1, y0: Y[k] + rb.y0, y1: Y[k] + rb.y1 }; };
+        const oSegs = k => {
+          const out = [];
+          const pid = best.C.PID[k];
+          if (pid >= 0) out.push([pid, k, false]);
+          best.C.PID.forEach((p, j) => { if (p === k) out.push([k, j, false]); });
+          extEdges.forEach(([ek, ext]) => { if (ek === k) out.push([k, ext, true]); });
+          return out;
+        };
+        const isOwn = (k, si) => oSegs(k).some(([a, b, isExt]) => {
+          const bx = isExt ? b.x : X[b], by = isExt ? b.y : Y[b];
+          return a === k ? ownHit(X[a], Y[a], bx, by, rel[k][si], RR[k] + 2)
+            : ownHit(bx, by, X[a], Y[a], rel[k][si], RR[k] + 2);
+        });
+        const lblCount = (k, si) => {
+          const b = absBox(k, si);
+          let n = 0;
+          for (let j = 0; j < ids.length; j++) {
+            if (j === k || !lab[j] || sIdx(ids[j]) < 0) continue;
+            const ob = absBox(j, sIdx(ids[j]));
+            if (ov(b.x0, b.x1, b.y0, b.y1, ob.x0, ob.x1, ob.y0, ob.y1) > 0) n++;
+          }
+          return n;
+        };
+        ids.forEach((id, k) => {
+          if (!lab[k] || sIdx(id) < 0) return;
+          // Bounds use grown boxes: the renderer draws text ~2px wider than the
+          // card measures, so a card-in-bounds label can read outside on the map.
+          const grownOut = b => b.x0 < 6 || b.x1 > width - 6 || b.y0 < 5 || b.y1 > height - 5;
+          const out0 = grownOut(absBox(k, sIdx(id)));
+          if (!out0 && (!isMediaConverter(raw(id)) || !isOwn(k, sIdx(id)))) return;
+          let cand = -1, candLbl = Infinity;
+          for (let si = 0; si < SIDES.length; si++) {
+            if (si === sIdx(id) || isOwn(k, si)) continue;
+            const b = absBox(k, si);
+            if (grownOut(b)) continue;
+            let icon = false;
+            for (let q = 0; q < NX.length; q++)
+              if (ov(b.x0, b.x1, b.y0, b.y1, NX[q] - NR[q] - 1, NX[q] + NR[q] + 1, NY[q] - NR[q] - 1, NY[q] + NR[q] + 1) > 0) { icon = true; break; }
+            if (icon) continue;
+            const l = lblCount(k, si);
+            if (l < candLbl) { candLbl = l; cand = si; if (!l) break; }
+          }
+          if (cand >= 0) { best.sides[id] = SIDES[cand]; if (nodes[id]) nodes[id].labelSide = SIDES[cand]; }
+        });
+      }
       this._segDebug = { pen: Math.round(best.pen), shift: best.shift, cached: !!best.cached, redo: best.redo || null,
         ms: Math.round(((typeof performance !== 'undefined') ? performance.now() : 0) - t0),
         br: Object.fromEntries(Object.entries(best.br).filter(([, v]) => v > 1).map(([key, v]) => [key, Math.round(v)])) };
@@ -1922,7 +2269,8 @@ class SnmpNetworkManagerCard extends HTMLElement {
     this._simulationId = (this._simulationId || 0) + 1;
     const currentSimId = this._simulationId;
     this._simulationRunning = true;
-    Object.values(this._nodes).forEach(n => { delete n.labelSide; });
+    // Pinned chain nodes keep the label sides the placer chose for them.
+    Object.values(this._nodes).forEach(n => { if (!n.fixed) delete n.labelSide; });
     const center_x = width / 2;
     const center_y = height / 2;
     const k = Math.sqrt((width * height) / (Object.keys(this._nodes).length || 1)) * 1.5;
