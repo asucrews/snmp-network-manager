@@ -40,8 +40,12 @@ function isGatewayNode(node, id) {
 function isLegacyRootedAP(node, id) {
   if (!node || node.kind !== 'device' || isMediaConverter(node)) return false;
   const name = node.attrs?.name || String(id ?? '').split(':').pop();
+  // 0.1.15 rooted any device whose name contains a gateway word, including a
+  // name-only access point ("Access Point Router…") with no is_ap flag. Q1=A
+  // still owns identity, so the prefix test lives here, in layout only.
   const isAP = node.attrs?.is_ap || name.startsWith('AP') ||
-    /^ap([ -]|$)/i.test(name) || String(id ?? '').includes(':ap:');
+    /^ap([ -]|$)/i.test(name) || /^access point(?![a-z0-9])/i.test(name) ||
+    String(id ?? '').includes(':ap:');
   if (!isAP) return false;
   const lower = name.toLowerCase();
   return lower.includes('gateway') || lower.includes('router') || lower.includes('firewall');
@@ -755,7 +759,9 @@ class SnmpNetworkManagerCard extends HTMLElement {
     Object.entries(newNodes).forEach(([id, node]) => {
       const n = { ...node, id };
       if (node.kind === 'device' || isMediaConverter(n)) {
-        const isGateway = isGatewayNode(n);
+        // CP3 r3: the gateway column holds what 0.1.15 put there — gateways by
+        // the old substring rule, i.e. isGatewayNode plus legacy-rooted APs.
+        const isGateway = isGatewayNode(n) || (node.kind === 'device' && isLegacyRootedAP(n, id));
         if (isGateway) {
           gateways.push(n);
         } else {
@@ -881,7 +887,11 @@ class SnmpNetworkManagerCard extends HTMLElement {
       const name = node.attrs?.name || id.split(':').pop();
       const n = { ...node, id };
       if (node.kind === 'device') {
-        const isGateway = isGatewayNode(n);
+        // D8c/CP3 r3: the center holds what 0.1.15 centered — gateways by the old
+        // substring rule, i.e. isGatewayNode plus legacy-rooted APs. The AP ring
+        // below keeps the Q1=A identity test (a name-only "Access Point …" AP
+        // without a gateway word sits on the switch ring, as 0.1.15 placed it).
+        const isGateway = isGatewayNode(n) || isLegacyRootedAP(n, id);
         const isAP = (n.attrs && n.attrs.is_ap) || name.startsWith('AP') || name.toLowerCase().startsWith('ap ') || name.toLowerCase().startsWith('ap-') || name.toLowerCase() === 'ap';
         if (isGateway) gateways.push(n);
         else if (isAP) aps.push(n);
@@ -1510,8 +1520,12 @@ class SnmpNetworkManagerCard extends HTMLElement {
   // remembered key skips the placer, so a data-specific error neither loops nor
   // logs every poll.
   _placeSegmentsOrFallback(segRoots, adj, width, height, rawNodes, fixed = null, refine = true) {
+    // The key deliberately omits the held-set size: any client churn changes it,
+    // so keying on it would retry a remembered failure on every poll. A failure
+    // is remembered per roots, dimensions and saved-mode; churn alone neither
+    // retries it nor logs again.
     const key = [...segRoots].sort().join(',') + '|' + Math.round(width) + 'x' +
-      Math.round(height) + (fixed ? '|F' + fixed.size : '');
+      Math.round(height) + (fixed && fixed.size ? '|F' : '');
     if (!this._segFailed) this._segFailed = new Set();
     if (this._segFailed.has(key)) return false;
     try {
@@ -2014,18 +2028,26 @@ class SnmpNetworkManagerCard extends HTMLElement {
       // Stage 1: the chain alone, best per direction. Stage 2: S's leaf arc and the room
       // switches' client arcs, with a label-room check. Stage 3: label sides for the best 30.
       // The chosen parameters and label sides are kept per path (S, converters, their switches),
-      // size and label mode; never per state or per client. A later layout reuses them while the
-      // chain alone (stage 1: spacing, clearance, lines, crossings, map edges; no labels) scores
-      // within 1000 of its score when chosen. A node landing on the path costs 1500+, so that
-      // searches again; jitter, client churn, counts, asleep/away and outages never do.
+      // map size, S's place and label mode; never per state or per client. The held set is
+      // deliberately not keyed: any client churn changes its size, and held nodes are
+      // re-pinned by id on reuse, so keying on it would re-place (and move the path) on
+      // every churn. Only S's rounded position is keyed; a genuinely moved root re-scores
+      // the chain and searches again through the reuse gate below. The endpoint-label bit
+      // stays: it names the label-room regime, which genuinely changes placement, and its
+      // flip threshold (40 endpoints) is out of churn reach on every payload. A later
+      // layout reuses them while the chain alone (stage 1: spacing, clearance, lines,
+      // crossings, map edges; no labels) scores within 1000 of its score when chosen. A
+      // node landing on the path costs 1500+, so that searches again; jitter, client
+      // churn, counts, asleep/away and outages never do.
       const cacheKey = [a0, Math.round(width), Math.round(height), epLabels ? 1 : 0, pathIds.join(','),
-        labelKey, fixed ? `F${fixed.size}:${Math.round(S.x)},${Math.round(S.y)}` : ''].join('|');
+        labelKey, fixed && fixed.size ? `F:${Math.round(S.x)},${Math.round(S.y)}` : ''].join('|');
       if (!this._segCache) this._segCache = new Map();
-      const cached = this._segCache.get(cacheKey);
+      const found = this._segCache.get(cacheKey);
+      const cands = Array.isArray(found) ? found : (found ? [found] : []);
       // S's step is kept as a fixed direction on the map (like theta), not relative to
       // `outward`, which turns a little whenever other nodes move: S then moves exactly as its
       // 0.1.13 position does.
-      const hit = cached && { ...cached, shift: { d: cached.shift.d, a: cached.shift.a - outward } };
+      const hits = cands.map(e => ({ ...e, shift: { d: e.shift.d, a: e.shift.a - outward } }));
       let best = null;
       // Reuse compares the chain alone (stage 1: spacing, clearance, lines,
       // crossings, map edges; no labels). A joining leaf that genuinely lands on
@@ -2041,7 +2063,21 @@ class SnmpNetworkManagerCard extends HTMLElement {
         const r = score(C, c.theta, c.U, c.shift, 1);
         return skipCliff ? r.pen - (r.br.clearHard || 0) : r.pen;
       };
-      if (hit && chainPen(hit, true) <= hit.chainPen + 1000) {
+      // CP3 r3: one key can hold several placements (a churned poll re-searched and
+      // stored its own). Re-score each through the gate and keep the one closest
+      // to the current data: first the entry stored with the same held-set size
+      // (a reversed churn heals back instead of sticking with the churn-time
+      // placement), then the best-scoring one. Entries only accumulate on a
+      // gate-rejecting fresh search; a single entry behaves exactly as before.
+      const curN = fixed && fixed.size ? fixed.size : -1;
+      let hit = null, hitDn = Infinity, hitPen = Infinity;
+      hits.forEach(h => {
+        const p = chainPen(h, true);
+        if (p > h.chainPen + 1000) return;
+        const dn = Math.abs((Number.isFinite(h.n) ? h.n : -1) - curN);
+        if (dn < hitDn || (dn === hitDn && p < hitPen)) { hit = h; hitDn = dn; hitPen = p; }
+      });
+      if (hit) {
         best = { ...hit, C: build(hit.theta, hit.U, hit.sSide, hit.fork, hit.shift, hit.rot), br: {}, cached: true };
         // A fresh search may have polished node positions past the grid (see
         // below); the cache key already pins every input, so restore those exact
@@ -2184,11 +2220,18 @@ class SnmpNetworkManagerCard extends HTMLElement {
         best = cur;
       }
       if (this._segCache.size >= 16) this._segCache.delete(this._segCache.keys().next().value);
-      this._segCache.delete(cacheKey);
-      this._segCache.set(cacheKey, { theta: best.theta, U: best.U, fork: best.fork,
+      // CP3 r3: keep earlier placements under the same key (at most 4, oldest
+      // dropped) so the reuse above can heal back when a churn reverses.
+      const entry = { theta: best.theta, U: best.U, fork: best.fork,
         shift: { d: best.shift.d, a: best.shift.a + outward },
         sSide: best.sSide, rot: best.rot, pen: best.pen, sides: best.sides, chainPen: chainPen(best, true),
-        pos: Object.fromEntries(ids.map((id, k) => [id, [best.C.X[k], best.C.Y[k]]])) });
+        n: fixed && fixed.size ? fixed.size : -1,
+        pos: Object.fromEntries(ids.map((id, k) => [id, [best.C.X[k], best.C.Y[k]]])) };
+      const prev = this._segCache.get(cacheKey);
+      const list = Array.isArray(prev) ? prev.concat([entry]) : (prev ? [prev, entry] : [entry]);
+      while (list.length > 4) list.shift();
+      this._segCache.delete(cacheKey);
+      this._segCache.set(cacheKey, list);
       }
       if (this._segCtx && this._segCtx.params && best && Number.isFinite(best.theta)) {
         this._segCtx.params[a0] = {
