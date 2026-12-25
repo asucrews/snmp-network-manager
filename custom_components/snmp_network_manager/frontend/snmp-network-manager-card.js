@@ -14,6 +14,23 @@ function isMediaConverter(node) {
   return node?.attrs?.media_converter === true;
 }
 
+// Gateway words match as whole words only: the brand "Firewalla" contains
+// "firewall" but is never a gateway by name.
+function hasGatewayWord(name) {
+  return /(^|[^a-z0-9])(gateway|router|firewall)(?![a-z0-9])/i.test(name || '');
+}
+
+// One gateway predicate for every name match: a media converter is never a
+// gateway by name, an explicit is_gateway flag (SNMP or registry) still wins
+// over is_ap, and only the name match loses to is_ap.
+function isGatewayNode(node, id) {
+  if (!node || isMediaConverter(node)) return false;
+  if (node.attrs?.is_gateway) return true;
+  if (node.attrs?.is_ap) return false;
+  const name = node.attrs?.name || String(id ?? node.id ?? '').split(':').pop();
+  return hasGatewayWord(name);
+}
+
 // BFS visit order: infrastructure devices first, then media converters,
 // then ordinary endpoints, so a converter path reads outward from the root.
 function bfsNodeRank(node) {
@@ -432,7 +449,7 @@ class SnmpNetworkManagerCard extends HTMLElement {
     const fill = this._config.fill !== false;
     const width = fill ? this._width : safeDimension(this._config.width, 1000);
     const height = fill ? this._height : safeDimension(this._config.height, 600);
-    
+
     const isCustom = !['clustered', 'concentric', 'force', 'grid'].includes(this._layoutMode);
     const layoutToRun = isCustom ? baseLayout : this._layoutMode;
     
@@ -490,13 +507,7 @@ class SnmpNetworkManagerCard extends HTMLElement {
     // Identify gateways/routers/firewalls as primary roots
     Object.keys(newNodes).forEach(id => {
       const node = newNodes[id];
-      const name = node.attrs?.name || id.split(':').pop();
-      if (node.kind === 'device' && (
-        node.attrs?.is_gateway ||
-        name.toLowerCase().includes('gateway') || 
-        name.toLowerCase().includes('router') || 
-        name.toLowerCase().includes('firewall')
-      )) {
+      if (node.kind === 'device' && isGatewayNode(node, id)) {
         roots.push(id);
         visited.add(id);
       }
@@ -558,10 +569,9 @@ class SnmpNetworkManagerCard extends HTMLElement {
     const endpoints = [];
     
     Object.entries(newNodes).forEach(([id, node]) => {
-      const name = node.attrs?.name || id.split(':').pop();
       const n = { ...node, id };
       if (node.kind === 'device' || isMediaConverter(n)) {
-        const isGateway = node.attrs?.is_gateway || name.toLowerCase().includes('gateway') || name.toLowerCase().includes('router') || name.toLowerCase().includes('firewall');
+        const isGateway = isGatewayNode(n);
         if (isGateway) {
           gateways.push(n);
         } else {
@@ -687,7 +697,7 @@ class SnmpNetworkManagerCard extends HTMLElement {
       const name = node.attrs?.name || id.split(':').pop();
       const n = { ...node, id };
       if (node.kind === 'device') {
-        const isGateway = n.attrs?.is_gateway || name.toLowerCase().includes('gateway') || name.toLowerCase().includes('router') || name.toLowerCase().includes('firewall');
+        const isGateway = isGatewayNode(n);
         const isAP = (n.attrs && n.attrs.is_ap) || name.startsWith('AP') || name.toLowerCase().startsWith('ap ') || name.toLowerCase().startsWith('ap-') || name.toLowerCase() === 'ap';
         if (isGateway) gateways.push(n);
         else if (isAP) aps.push(n);
@@ -749,18 +759,12 @@ class SnmpNetworkManagerCard extends HTMLElement {
     // Step 1: Identify gateways/routers/firewalls as primary roots
     Object.keys(newNodes).forEach(id => {
       const node = newNodes[id];
-      const name = node.attrs?.name || id.split(':').pop();
-      if (node.kind === 'device' && (
-        node.attrs?.is_gateway ||
-        name.toLowerCase().includes('gateway') || 
-        name.toLowerCase().includes('router') || 
-        name.toLowerCase().includes('firewall')
-      )) {
+      if (node.kind === 'device' && isGatewayNode(node, id)) {
         roots.push(id);
         visited.add(id);
       }
     });
-    
+
     // Step 2: Build an undirected adjacency list of connections for BFS traversal.
     // This allows us to find parent-child directions dynamically based on path distance from root.
     const neighbors = {};
@@ -3121,12 +3125,11 @@ class SnmpNetworkManagerCard extends HTMLElement {
     if (mapSummaryBar) {
       if (this._cardView === 'map') {
         const gateways = Object.entries(this._nodes).filter(([id, n]) => {
-          const name = (n.attrs?.name || '').toLowerCase();
-          return n.kind === 'device' && (n.attrs?.is_gateway || name.includes('gateway') || name.includes('router') || name.includes('firewall'));
+          return n.kind === 'device' && isGatewayNode(n, id);
         });
         const switches = Object.entries(this._nodes).filter(([id, n]) => {
           const name = (n.attrs?.name || '').toLowerCase();
-          const isGateway = n.attrs?.is_gateway || name.includes('gateway') || name.includes('router') || name.includes('firewall');
+          const isGateway = isGatewayNode(n, id);
           const isAP = n.attrs?.is_ap || name.startsWith('ap ') || name.startsWith('ap-') || name === 'ap' || id.includes(':ap:');
           return n.kind === 'device' && n.attrs?.integration === 'snmp_switch_manager' && !isGateway && !isAP;
         });
@@ -3225,7 +3228,7 @@ class SnmpNetworkManagerCard extends HTMLElement {
             icon = 'mdi:transit-connection-variant';
           } else if (node.kind === 'device') {
             const name = (node.attrs?.name || '').toLowerCase();
-            const isGateway = node.attrs?.is_gateway || name.includes('gateway') || name.includes('router') || name.includes('firewall');
+            const isGateway = isGatewayNode(node, id);
             const isAP = node.attrs?.is_ap || name.startsWith('ap ') || name.startsWith('ap-') || name === 'ap' || id.includes(':ap:');
             if (isGateway) {
               type = 'Gateway';
@@ -3589,7 +3592,7 @@ class SnmpNetworkManagerCard extends HTMLElement {
             
             // Track unique displayed devices
             const pName = (parentNode.attrs?.name || '').toLowerCase();
-            const isGateway = parentNode.attrs?.is_gateway || pName.includes('gateway') || pName.includes('router') || pName.includes('firewall');
+            const isGateway = isGatewayNode(parentNode, parentId);
             const isAP = parentNode.attrs?.is_ap || pName.startsWith('ap ') || pName.startsWith('ap-') || pName === 'ap' || parentId.includes(':ap:');
             
             if (isGateway) {
@@ -3604,7 +3607,7 @@ class SnmpNetworkManagerCard extends HTMLElement {
             
             childrenToShow.forEach(item => {
               const cName = (item.node.attrs?.name || '').toLowerCase();
-              const cIsGateway = item.node.attrs?.is_gateway || cName.includes('gateway') || cName.includes('router') || cName.includes('firewall');
+              const cIsGateway = isGatewayNode(item.node, item.id);
               const cIsAP = item.node.attrs?.is_ap || cName.startsWith('ap ') || cName.startsWith('ap-') || cName === 'ap' || item.id.includes(':ap:');
               
               if (item.node.kind === 'endpoint' && !isMediaConverter(item.node)) {
@@ -3717,8 +3720,7 @@ class SnmpNetworkManagerCard extends HTMLElement {
  
           ${filteredGroups.map(({ parentId, parentNode, children }) => {
             let icon = 'mdi:help-network';
-            const pName = (parentNode.attrs?.name || '').toLowerCase();
-            const isGateway = parentNode.attrs?.is_gateway || pName.includes('gateway') || pName.includes('router') || pName.includes('firewall');
+            const isGateway = isGatewayNode(parentNode, parentId);
             if (isGateway) {
               icon = 'mdi:shield-key';
             } else if (parentNode.attrs?.is_ap) {
@@ -3935,7 +3937,7 @@ class SnmpNetworkManagerCard extends HTMLElement {
         icon = 'mdi:transit-connection-variant';
         specificKind = 'media_converter';
       } else if (node.kind === 'device') {
-        const isGateway = node.attrs?.is_gateway || name.toLowerCase().includes('gateway') || name.toLowerCase().includes('router') || name.toLowerCase().includes('firewall');
+        const isGateway = isGatewayNode(node, id);
         if (isGateway) { icon = 'mdi:shield-key'; specificKind = 'gateway'; }
         else if ((node.attrs && node.attrs.is_ap) || name.startsWith('AP') || name.toLowerCase().startsWith('ap ') || name.toLowerCase().startsWith('ap-') || name.toLowerCase() === 'ap') {
           icon = 'mdi:access-point';
