@@ -2259,27 +2259,37 @@ class TopologyEngine:
                 # the verdict below overwrites it, so registry evidence is
                 # re-evaluated here where it takes effect. The brand
                 # "Firewalla" alone never matches by name.
-                if not is_gateway and matching_dev is not None:
-                    reg_words = (
-                        get_name_words(matching_dev.manufacturer)
-                        | get_name_words(matching_dev.model)
-                        | get_name_words(matching_dev.name)
-                    )
-                    if reg_words & {"router", "gateway", "firewall"}:
-                        is_gateway = True
-                    # Firewalla box products are routers/firewalls: a registry
-                    # manufacturer of exactly "Firewalla" (case-insensitive,
-                    # stripped) is a gateway, unless the device is an access
-                    # point (AP7) or a switch (SE).
-                    elif (
-                        str(matching_dev.manufacturer or "").strip().lower()
-                        == "firewalla"
-                        and not is_access_point_device(matching_dev)
-                        and not is_switch_device(
-                            name, data.get("sys_descr"), matching_dev
+                if not is_gateway:
+                    if matching_dev is not None:
+                        reg_words = (
+                            get_name_words(matching_dev.manufacturer)
+                            | get_name_words(matching_dev.model)
+                            | get_name_words(matching_dev.name)
+                        )
+                        if reg_words & {"router", "gateway", "firewall"}:
+                            is_gateway = True
+                    # Firewalla box products are routers: a polled device whose
+                    # SNMP sysDescr or matched registry manufacturer contains
+                    # the whole-word brand token "firewalla" is a gateway,
+                    # unless it is an access point or a switch. (The live SNMP
+                    # device carries the full sysDescr string as its
+                    # manufacturer, so an exact-manufacturer rule would miss
+                    # it, and the sysDescr alone may be the only signal when
+                    # the poll answers nothing else.)
+                    if not is_gateway and "firewalla" in (
+                        get_name_words(data.get("sys_descr"))
+                        | get_name_words(
+                            matching_dev.manufacturer
+                            if matching_dev is not None
+                            else None
                         )
                     ):
-                        is_gateway = True
+                        if not is_access_point_device(
+                            matching_dev
+                        ) and not is_switch_device(
+                            name, data.get("sys_descr"), matching_dev
+                        ):
+                            is_gateway = True
 
                 # Unknown, not "not a gateway": when the SNMP inputs were
                 # not fetched this poll, keep the stored flag so a failed

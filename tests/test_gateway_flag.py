@@ -255,10 +255,24 @@ class TestFirewallaManufacturerRule(unittest.TestCase):
             )
         )
 
-    def test_sysdescr_firewalla_only_is_not_gateway(self):
+    def test_sysdescr_style_manufacturer_is_gateway(self):
+        # The live SNMP registry entry carries the full sysDescr string as
+        # its manufacturer: the whole-word brand token still flags it.
+        self.assertTrue(
+            self._poll_with_device(
+                "Firewalla",
+                "Firewalla",
+                "Linux Firewalla 5.15.0-27-generic",
+                None,
+                sys_descr="Managed Device",
+            )
+        )
+
+    def test_sysdescr_firewalla_only_is_gateway(self):
+        # No registry match at all: the sysDescr brand token alone flags it.
         h = Harness("Plain Box 1")
         h.client.sys_descr = "Linux Firewalla 5.15"
-        self.assertFalse(self._flag(h.poll(), "Plain Box 1"))
+        self.assertTrue(self._flag(h.poll(), "Plain Box 1"))
 
 
 if __name__ == "__main__":
