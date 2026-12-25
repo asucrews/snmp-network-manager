@@ -2094,14 +2094,17 @@ class SnmpNetworkManagerCard extends HTMLElement {
             const p = hit.pos[id];
             if (p && Number.isFinite(p[0]) && Number.isFinite(p[1])) { best.C.X[k] = p[0]; best.C.Y[k] = p[1]; }
           });
-          // CP3 r4: when nothing is held (fixed unset) the restored positions
-          // are pinned by nothing else, so re-score them through the same
-          // +1000 gate used for candidates; a stale restore falls back to the
-          // fresh parametric build above, which the gate already accepted. A
-          // small S shift on client churn still passes and keeps reusing.
-          if (!(fixed && fixed.size) && Number.isFinite(hit.chainPen)) {
+          // CP3 r5: when nothing is held (fixed unset) the restored positions
+          // are pinned by nothing else, so re-score them — against the
+          // polished pen stored with the entry (the placement as actually
+          // stored, not the unpolished parametric score). A stale restore
+          // falls back to the fresh parametric build above, which the reuse
+          // gate already accepted; a small S shift on client churn still
+          // passes and keeps reusing. Entries stored before the polished
+          // pen existed skip the check, as before.
+          if (!(fixed && fixed.size) && Number.isFinite(hit.chainPenPolished)) {
             const r = score(best.C, hit.theta, hit.U, hit.shift, 1);
-            if (r.pen - (r.br.clearHard || 0) > hit.chainPen + 1000) {
+            if (r.pen - (r.br.clearHard || 0) > hit.chainPenPolished + 1000) {
               ids.forEach((id, k) => { best.C.X[k] = built[k][0]; best.C.Y[k] = built[k][1]; });
             }
           }
@@ -2234,6 +2237,14 @@ class SnmpNetworkManagerCard extends HTMLElement {
         }
         best = cur;
       }
+      // CP3 r5: score first, so a throw in the scorers cannot lose the old
+      // entry: nothing is deleted until the new entry is fully built. The
+      // parametric chainPen below keeps the reuse gate's unpolished-vs-
+      // unpolished comparison; chainPenPolished scores the placement as
+      // actually stored (post-polish), which is what the restore gate judges.
+      const storePen = chainPen(best, true);
+      const polR = score(best.C, best.theta, best.U, best.shift, 1);
+      const polPen = polR.pen - (polR.br.clearHard || 0);
       // CP3 r4: take this key out first, so that when it is also the oldest key
       // the size cap below evicts a different key instead of dropping this
       // key's own candidate list.
@@ -2244,7 +2255,8 @@ class SnmpNetworkManagerCard extends HTMLElement {
       // dropped) so the reuse above can heal back when a churn reverses.
       const entry = { theta: best.theta, U: best.U, fork: best.fork,
         shift: { d: best.shift.d, a: best.shift.a + outward },
-        sSide: best.sSide, rot: best.rot, pen: best.pen, sides: best.sides, chainPen: chainPen(best, true),
+        sSide: best.sSide, rot: best.rot, pen: best.pen, sides: best.sides, chainPen: storePen,
+        chainPenPolished: polPen,
         n: fixed && fixed.size ? fixed.size : -1,
         pos: Object.fromEntries(ids.map((id, k) => [id, [best.C.X[k], best.C.Y[k]]])) };
       const list = Array.isArray(prev) ? prev.concat([entry]) : (prev ? [prev, entry] : [entry]);
