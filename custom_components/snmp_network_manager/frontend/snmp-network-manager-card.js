@@ -1076,6 +1076,16 @@ class SnmpNetworkManagerCard extends HTMLElement {
     }
   }
 
+  // A converter area name longer than 14 characters wraps at the last space at or
+  // before the middle (no space: no wrap), below 600 px only.
+  _wrapTop(text) {
+    if (text.length <= 14 || !text.includes(' ')) return [text];
+    let cut = -1;
+    for (let i = 0; i < text.length; i++) if (text[i] === ' ' && i <= text.length / 2) cut = i;
+    if (cut < 0) return [text];
+    return [text.slice(0, cut), text.slice(cut + 1)];
+  }
+
   // Label lines for a node: a media converter with an HA area shows the area (what a
   // visitor knows) over "media converter"; everything else shows its name as before.
   _nodeLabelLines(node, displayName, suffix = '') {
@@ -1084,7 +1094,13 @@ class SnmpNetworkManagerCard extends HTMLElement {
     if (isMediaConverter(node)) {
       const dev = this._hass?.devices?.[node.attrs?.device_id];
       const area = dev?.area_id ? this._hass?.areas?.[dev.area_id]?.name : null;
-      if (area) return cut ? [area, 'offline'] : (this._narrowMap ? [area] : [area, 'media converter']);
+      if (area) {
+        // Below 600 px a long area wraps (node.wrapTop); below 420 px the "media
+        // converter" second line stays off (so up to 3 lines); "offline" stays last.
+        const top = node.wrapTop ? this._wrapTop(area) : [area];
+        if (cut) return [...top, 'offline'];
+        return this._narrowMap ? [...top] : [...top, 'media converter'];
+      }
       if (cut) return [displayName, 'offline'];
     }
     const lines = this._nodeNameLines(node, `${displayName}${suffix}`);
@@ -1258,8 +1274,11 @@ class SnmpNetworkManagerCard extends HTMLElement {
       const variants = [];
       if (isMediaConverter(n)) {
         const dev = this._hass?.devices?.[n.attrs?.device_id];
-        const top = (dev?.area_id ? this._hass?.areas?.[dev.area_id]?.name : null) || name;
-        variants.push([top, 'media converter'], [top, 'offline'], [top]);
+        const area = (dev?.area_id ? this._hass?.areas?.[dev.area_id]?.name : null) || name;
+        // Same wrap as the drawn label (node.wrapTop below 600 px): reserved boxes,
+        // drawn lines, _labelBox and _labelSvg change together.
+        const top = n.wrapTop ? this._wrapTop(area) : [area];
+        variants.push([...top, 'media converter'], [...top, 'offline'], [...top]);
       } else if (n.kind === 'device') {
         [name, `${name} (00)`].forEach(t => {
           const nl = this._nodeNameLines(n, t);
@@ -1338,7 +1357,12 @@ class SnmpNetworkManagerCard extends HTMLElement {
       const group = new Set([sId, ...chain, ...sLeaves]);
       if (narrow) {
         [sId, ...chain].forEach(id => {
-          if (raw(id)?.kind === 'device') (nodes[id] || (nodes[id] = { ...raw(id), id })).wrapLabel = true;
+          const n = nodes[id] || (nodes[id] = { ...raw(id), id });
+          // D13: below 600 px a converter wraps a long area name; a device wraps its
+          // switch name as before. The flag rides on the node so the drawn label and
+          // the reserved boxes read the same wrap.
+          if (raw(id)?.kind === 'device') n.wrapLabel = true;
+          else if (isMediaConverter(raw(id))) n.wrapTop = true;
         });
       }
       const ids = [sId, ...chain, ...sLeaves];
@@ -1346,7 +1370,7 @@ class SnmpNetworkManagerCard extends HTMLElement {
       const R = ids.map(id => rOf(raw(id)));
       const leaf = ids.map(id => id !== sId && isLeaf(id));
       const lab = ids.map(id => hasLabel(raw(id)));
-      const rel = ids.map(id => (hasLabel(raw(id)) ? relBoxes(id, { ...raw(id), id, wrapLabel: nodes[id]?.wrapLabel }, id === sId) : null));
+      const rel = ids.map(id => (hasLabel(raw(id)) ? relBoxes(id, { ...raw(id), id, wrapLabel: nodes[id]?.wrapLabel, wrapTop: nodes[id]?.wrapTop }, id === sId) : null));
 
       const obs = Object.values(nodes).filter(n => !group.has(n.id) && Number.isFinite(n.x));
       let cx = 0, cy = 0;
